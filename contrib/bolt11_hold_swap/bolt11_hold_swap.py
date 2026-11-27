@@ -1,0 +1,660 @@
+#!/usr/bin/env python3
+import argparse
+import asyncio
+import json
+import math
+import os
+import subprocess
+import sys
+import time
+from decimal import Decimal
+from pathlib import Path
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from electrum import crandom
+from electrum.bitcoin import address_to_scripthash
+from electrum.daemon import Daemon
+from electrum.fee_policy import FeePolicy
+from electrum.simple_config import SimpleConfig
+from electrum.submarine_swaps import (
+    MAX_LOCKTIME_DELTA,
+    MIN_LOCKTIME_DELTA,
+    SwapData,
+    SwapManager,
+    _check_swap_scriptcode,
+)
+from electrum.transaction import PartialTxInput, PartialTxOutput, Transaction, TxOutpoint
+from electrum.util import create_and_start_event_loop
+from electrum.wallet import create_new_wallet
+from electrum_ecc import ECPrivkey
+
+
+DEFAULT_SWAPSERVER = "http://127.0.0.1:8000"
+DEFAULT_MINT = "http://127.0.0.1:3338"
+DEFAULT_CLI = "bolt11-hold-mint"
+DEFAULT_CLTV = 432
+SETTLE_SAFETY_MARGIN_BLOCKS = 22
+RECOVERY_DIRNAME = "bolt11_hold_swaps"
+CLI_TIMEOUT_SECONDS = 120
+
+
+class SwapAbort(Exception):
+
+    def __init__(self, message, *, details=None):
+        super().__init__(message)
+        self.details = details or {}
+
+
+def check_swap_conditions(
+    *,
+    settle_deadline,
+    locktime,
+    current_height,
+    tip_is_stale,
+    margin=SETTLE_SAFETY_MARGIN_BLOCKS,
+):
+    if tip_is_stale:
+        raise SwapAbort("blockchain tip is stale")
+    remaining = locktime - current_height
+    if not MIN_LOCKTIME_DELTA <= remaining <= MAX_LOCKTIME_DELTA:
+        raise SwapAbort(
+            f"onchain locktime {locktime} is {remaining} blocks ahead of height {current_height}, "
+            f"not within {MIN_LOCKTIME_DELTA}..{MAX_LOCKTIME_DELTA}")
+    if not isinstance(settle_deadline, int):
+        raise SwapAbort(f"mint quote settle_deadline is not a block height: {settle_deadline!r}")
+    if settle_deadline <= current_height + margin:
+        raise SwapAbort(
+            f"settle_deadline {settle_deadline} is not above height {current_height} + margin {margin}")
+    if settle_deadline <= locktime + margin:
+        raise SwapAbort(
+            f"settle_deadline {settle_deadline} is not above onchain locktime {locktime} + margin {margin}")
+
+
+def check_swap_costs(*, incoming_sat, outgoing_sat):
+    costs_abs = outgoing_sat - incoming_sat
+    costs_ratio = 1 - incoming_sat / outgoing_sat
+    if costs_abs < 10_000:
+        return
+    if costs_ratio > 0.25:
+        raise SwapAbort(f"total swap costs are insane: {costs_ratio=}, {costs_abs=} sat")
+    if costs_abs > 1_000_000 and costs_ratio > 0.15:
+        raise SwapAbort(f"total swap costs are insane: {costs_ratio=}, {costs_abs=} sat")
+
+
+def expected_onchain_amount(*, amount_sat, pairs):
+    try:
+        pair = pairs["pairs"]["BTC/BTC"]
+        percentage = Decimal(str(pair["fees"]["percentage"]))
+        mining_fee = pair["fees"]["minerFees"]["baseAsset"]["mining_fee"]
+        min_amount = pair["limits"]["minimal"]
+        max_amount = pair["limits"]["max_reverse_amount"]
+    except (KeyError, TypeError) as e:
+        raise SwapAbort(f"swapserver getpairs response is malformed: {e!r}") from e
+    if not min_amount <= amount_sat <= max_amount:
+        raise SwapAbort(f"amount {amount_sat} sat is outside the swapserver limits {min_amount}..{max_amount}")
+    return amount_sat + math.ceil(percentage * amount_sat / 100) + mining_fee
+
+
+def extract_preimage(swap, claim_tx):
+    preimage = SwapManager.extract_preimage(swap, claim_tx)
+    if preimage is None:
+        raise SwapAbort(f"claim tx {claim_tx.txid()} does not reveal the swap preimage")
+    return preimage
+
+
+def make_swap(*, payment_hash, refund_privkey, redeem_script, locktime, lockup_address):
+    swap = SwapData(
+        is_reverse=False,
+        locktime=locktime,
+        onchain_amount=0,
+        lightning_amount=0,
+        redeem_script=redeem_script,
+        preimage=None,
+        prepay_hash=None,
+        privkey=refund_privkey,
+        lockup_address=lockup_address,
+        claim_to_output=None,
+        funding_txid=None,
+        spending_txid=None,
+        is_redeemed=False,
+    )
+    swap._payment_hash = payment_hash
+    return swap
+
+
+def recovery_path(*, recovery_dir, payment_hash):
+    return Path(recovery_dir) / f"{payment_hash}.json"
+
+
+def save_recovery(path, recovery):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    try:
+        os.write(fd, json.dumps(recovery, indent=2).encode())
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    dir_fd = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def load_recovery(path):
+    return json.loads(Path(path).read_text())
+
+
+def funding_output_index(funding_tx, lockup_address):
+    for index, txout in enumerate(funding_tx.outputs()):
+        if txout.address == lockup_address:
+            return index
+    raise SwapAbort(f"funding tx {funding_tx.txid()} has no output to {lockup_address}")
+
+
+class HttpSwapServer:
+
+    def __init__(self, *, network, url):
+        self.network = network
+        self.url = url.rstrip("/")
+
+    def send(self, method, data):
+        try:
+            return self.network.run_from_another_thread(self._send(method, data))
+        except SwapAbort:
+            raise
+        except Exception as e:
+            raise SwapAbort(f"swapserver {method} failed: {e}") from e
+
+    async def _send(self, method, data):
+        raw = await self.network.async_send_http_on_proxy(
+            "post" if data else "get", f"{self.url}/{method}", json=data, timeout=30)
+        response = json.loads(raw)
+        if not isinstance(response, dict):
+            raise SwapAbort(f"swapserver returned a non-object for {method}")
+        return response
+
+
+class CashuCli:
+
+    def __init__(self, *, path, mint_url, cltv):
+        self.path = path
+        self.mint_url = mint_url
+        self.cltv = cltv
+
+    def _run(self, *args):
+        command = [self.path, *args]
+        try:
+            result = subprocess.run(
+                command, capture_output=True, text=True, timeout=CLI_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired as e:
+            raise SwapAbort(f"cashu cli timed out: {' '.join(command)}") from e
+        if result.returncode != 0:
+            raise SwapAbort(f"cashu cli failed: {' '.join(command)}: {result.stderr.strip()}")
+        return json.loads(result.stdout)
+
+    def quote(self, payment_hash, amount_sat):
+        return self._run(
+            "quote", self.mint_url, payment_hash.hex(), str(amount_sat), "--cltv", str(self.cltv))
+
+    def status(self, quote_id):
+        return self._run("status", quote_id)
+
+    def settle(self, quote_id, preimage):
+        return self._run("settle", quote_id, preimage.hex())
+
+    def mint(self, quote_id):
+        return self._run("mint", quote_id)
+
+
+class ElectrumChain:
+
+    def __init__(self, *, network, wallet, password, poll_interval, log):
+        self.network = network
+        self.wallet = wallet
+        self.password = password
+        self.poll_interval = poll_interval
+        self.log = log
+        self._transactions = {}
+
+    def height(self):
+        return self.network.get_local_height()
+
+    def tip_is_stale(self):
+        return self.network.blockchain().is_tip_stale()
+
+    def history(self, address):
+        scripthash = address_to_scripthash(address)
+        history = self.network.run_from_another_thread(
+            self.network.get_history_for_scripthash(scripthash))
+        return [item["tx_hash"] for item in history]
+
+    def transaction(self, txid):
+        if txid not in self._transactions:
+            self._transactions[txid] = Transaction(
+                self.network.run_from_another_thread(self.network.get_transaction(txid)))
+        return self._transactions[txid]
+
+    def spending_txs(self, *, swap, funding_txid, funding_vout):
+        outpoint = (funding_txid, funding_vout)
+        spenders = []
+        for txid in self.history(swap.lockup_address):
+            if txid == funding_txid:
+                continue
+            tx = self.transaction(txid)
+            if any(
+                (txin.prevout.txid.hex(), txin.prevout.out_idx) == outpoint
+                for txin in tx.inputs()
+            ):
+                spenders.append(tx)
+        return spenders
+
+    def make_funding_tx(self, *, lockup_address, amount_sat):
+        tx = self.wallet.make_unsigned_transaction(
+            outputs=[PartialTxOutput.from_address_and_value(lockup_address, amount_sat)],
+            rbf=True,
+            fee_policy=FeePolicy(self.wallet.config.FEE_POLICY),
+        )
+        self.wallet.sign_transaction(tx, self.password)
+        return tx
+
+    def broadcast(self, tx):
+        self.network.run_from_another_thread(self.network.broadcast_transaction(tx))
+
+    def build_refund_tx(self, *, swap, recovery):
+        funding_txid = recovery["funding_txid"]
+        txin = PartialTxInput(
+            prevout=TxOutpoint(txid=bytes.fromhex(funding_txid), out_idx=recovery["funding_vout"]))
+        txin.utxo = self.transaction(funding_txid)
+        txin, locktime = SwapManager.create_claim_txin(txin=txin, swap=swap)
+        tx = self.wallet.make_unsigned_transaction(
+            coins=[],
+            inputs=[txin],
+            outputs=[PartialTxOutput.from_address_and_value(self.wallet.get_unused_address(), "!")],
+            fee_policy=FeePolicy(self.wallet.config.FEE_POLICY),
+            rbf=False,
+            locktime=locktime,
+        )
+        return self.wallet.sign_transaction(tx, self.password)
+
+
+def _int_field(response, name):
+    value = response.get(name)
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise SwapAbort(f"swapserver response field {name} is not an integer: {value!r}")
+    return value
+
+
+def _hex_field(response, name):
+    value = response.get(name)
+    if not isinstance(value, str):
+        raise SwapAbort(f"swapserver response field {name} is not a hex string: {value!r}")
+    try:
+        return bytes.fromhex(value)
+    except ValueError as e:
+        raise SwapAbort(f"swapserver response field {name} is not hex: {value!r}") from e
+
+
+def wait_for_held(*, cli, quote_id, log, timeout, interval):
+    deadline = time.time() + timeout
+    while True:
+        status = cli.status(quote_id)
+        hold_state = status.get("hold_state")
+        if hold_state == "HELD":
+            return status
+        if hold_state in ("CANCELLED", "SETTLED"):
+            raise SwapAbort(f"mint quote {quote_id} is {hold_state}, not funding the swap")
+        if time.time() > deadline:
+            raise SwapAbort(f"timed out waiting for mint quote {quote_id} to be HELD")
+        log(f"mint quote {quote_id} hold_state is {hold_state}")
+        time.sleep(interval)
+
+
+def settle_mint_quote(*, cli, quote_id, preimage, log, chain, settle_deadline, interval):
+    while True:
+        try:
+            status = cli.settle(quote_id, preimage)
+            if status.get("hold_state") == "SETTLED":
+                return status
+            error = f"mint quote {quote_id} is {status.get('hold_state')}, not SETTLED"
+        except SwapAbort as e:
+            error = str(e)
+        if settle_deadline is not None and chain.height() <= settle_deadline:
+            log(f"settling mint quote {quote_id} failed ({error}), retrying")
+            time.sleep(interval)
+            continue
+        raise SwapAbort(error)
+
+
+def wait_for_claim(*, chain, swap, funding_txid, funding_vout, log, timeout, interval, recovery_file):
+    deadline = time.time() + timeout
+    while True:
+        for tx in chain.spending_txs(
+            swap=swap, funding_txid=funding_txid, funding_vout=funding_vout
+        ):
+            try:
+                return tx, extract_preimage(swap, tx)
+            except SwapAbort:
+                continue
+        height = chain.height()
+        if height >= swap.locktime:
+            return None, None
+        if time.time() > deadline:
+            raise SwapAbort(
+                f"no swapserver claim before the wall-clock limit, current height {height}; "
+                f"run 'refund --recovery {recovery_file}' at height >= {swap.locktime}")
+        log(f"waiting for the swapserver claim, height {height}, locktime {swap.locktime}")
+        time.sleep(interval)
+
+
+def wait_for_ready(*, network, wallet, log, timeout, interval):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if network.is_connected() and wallet.is_up_to_date():
+            return
+        log("waiting for the network and the wallet to sync")
+        time.sleep(interval)
+    raise SwapAbort("network or wallet did not become ready")
+
+
+def run_swap(
+    *,
+    amount_sat,
+    server,
+    cli,
+    chain,
+    log,
+    recovery_dir,
+    hold_timeout=600,
+    claim_timeout=3600,
+    poll_interval=5,
+):
+    summary = {}
+    try:
+        refund_privkey = crandom.get_rand_bytes(32)
+        refund_pubkey = ECPrivkey(refund_privkey).get_public_key_bytes(compressed=True)
+
+        log("requesting the payment hash and the lockup details from the swapserver")
+        response = server.send(
+            "createnormalswap",
+            {"invoiceAmount": amount_sat, "refundPublicKey": refund_pubkey.hex()},
+        )
+        payment_hash = _hex_field(response, "preimageHash")
+        redeem_script = _hex_field(response, "redeemScript")
+        locktime = _int_field(response, "timeoutBlockHeight")
+        onchain_amount_sat = _int_field(response, "expectedAmount")
+        lockup_address = response.get("address")
+        if len(payment_hash) != 32:
+            raise SwapAbort(f"swapserver payment hash is {len(payment_hash)} bytes, not 32")
+        if not isinstance(lockup_address, str):
+            raise SwapAbort(f"swapserver lockup address is not a string: {lockup_address!r}")
+        summary["payment_hash"] = payment_hash.hex()
+        summary["locktime"] = locktime
+        summary["onchain_amount_sat"] = onchain_amount_sat
+
+        try:
+            _check_swap_scriptcode(
+                redeem_script=redeem_script,
+                lockup_address=lockup_address,
+                payment_hash=payment_hash,
+                locktime=locktime,
+                refund_pubkey=refund_pubkey,
+                claim_pubkey=None,
+            )
+        except Exception as e:
+            raise SwapAbort(f"swap redeem script check failed: {e}") from e
+
+        expected_amount = expected_onchain_amount(amount_sat=amount_sat, pairs=server.send("getpairs", None))
+        if not expected_amount - 1 <= onchain_amount_sat <= expected_amount:
+            raise SwapAbort(
+                f"swapserver expects {onchain_amount_sat} sat onchain, not the {expected_amount} sat fee estimate")
+        check_swap_costs(incoming_sat=amount_sat, outgoing_sat=onchain_amount_sat)
+
+        swap = make_swap(
+            payment_hash=payment_hash,
+            refund_privkey=refund_privkey,
+            redeem_script=redeem_script,
+            locktime=locktime,
+            lockup_address=lockup_address,
+        )
+
+        quote = cli.quote(payment_hash, amount_sat)
+        quote_id = quote["quote"]
+        summary["quote"] = quote_id
+        log(f"created mint quote {quote_id} for {amount_sat} sat, sending the invoice to the swapserver")
+        server.send("addswapinvoice", {"invoice": quote["bolt11"], "refundPublicKey": refund_pubkey.hex()})
+
+        status = wait_for_held(cli=cli, quote_id=quote_id, log=log, timeout=hold_timeout, interval=poll_interval)
+        settle_deadline = status.get("settle_deadline")
+        summary["settle_deadline"] = settle_deadline
+        current_height = chain.height()
+        check_swap_conditions(
+            settle_deadline=settle_deadline,
+            locktime=locktime,
+            current_height=current_height,
+            tip_is_stale=chain.tip_is_stale(),
+        )
+        log(
+            f"swap conditions ok: settle_deadline {settle_deadline}, onchain locktime {locktime}, "
+            f"height {current_height}, funding {onchain_amount_sat} sat")
+
+        funding_tx = chain.make_funding_tx(lockup_address=lockup_address, amount_sat=onchain_amount_sat)
+        funding_txid = funding_tx.txid()
+        recovery = {
+            "payment_hash": payment_hash.hex(),
+            "refund_privkey": refund_privkey.hex(),
+            "redeem_script": redeem_script.hex(),
+            "lockup_address": lockup_address,
+            "locktime": locktime,
+            "settle_deadline": settle_deadline,
+            "funding_txid": funding_txid,
+            "funding_vout": funding_output_index(funding_tx, lockup_address),
+            "onchain_amount_sat": onchain_amount_sat,
+            "lightning_amount_sat": amount_sat,
+            "quote": quote_id,
+        }
+        recovery_file = recovery_path(recovery_dir=recovery_dir, payment_hash=payment_hash.hex())
+        save_recovery(recovery_file, recovery)
+        summary["recovery_file"] = str(recovery_file)
+        summary["funding_txid"] = funding_txid
+        swap.funding_txid = funding_txid
+        chain.broadcast(funding_tx)
+        log(f"broadcast funding tx {funding_txid}, refund material in {recovery_file}")
+
+        claim_tx, preimage = wait_for_claim(
+            chain=chain, swap=swap, funding_txid=funding_txid,
+            funding_vout=recovery["funding_vout"], log=log,
+            timeout=claim_timeout, interval=poll_interval, recovery_file=recovery_file)
+        if claim_tx is None:
+            refund_tx = chain.build_refund_tx(swap=swap, recovery=recovery)
+            if refund_tx is None or not refund_tx.is_complete():
+                raise SwapAbort("could not sign the refund tx")
+            summary["status"] = "refunded"
+            summary["refund_txid"] = refund_tx.txid()
+            log(f"no claim by locktime {locktime}, broadcasting refund tx {refund_tx.txid()}")
+            chain.broadcast(refund_tx)
+            return summary
+
+        swap.spending_txid = claim_tx.txid()
+        swap.preimage = preimage
+        summary["status"] = "swapped"
+        summary["claim_txid"] = swap.spending_txid
+        summary["preimage"] = preimage.hex()
+        log(f"claim tx {swap.spending_txid} reveals preimage {preimage.hex()}, settling the mint quote")
+
+        settle_mint_quote(
+            cli=cli, quote_id=quote_id, preimage=preimage, log=log,
+            chain=chain, settle_deadline=settle_deadline, interval=poll_interval)
+        minted = cli.mint(quote_id)
+        summary["ecash_amount_sat"] = minted.get("amount")
+        return summary
+    except Exception as e:
+        raise SwapAbort(str(e), details=summary) from e
+
+
+def run_refund(*, recovery, chain, cli, log, interval):
+    payment_hash = bytes.fromhex(recovery["payment_hash"])
+    swap = make_swap(
+        payment_hash=payment_hash,
+        refund_privkey=bytes.fromhex(recovery["refund_privkey"]),
+        redeem_script=bytes.fromhex(recovery["redeem_script"]),
+        locktime=recovery["locktime"],
+        lockup_address=recovery["lockup_address"],
+    )
+    summary = {
+        "payment_hash": payment_hash.hex(),
+        "funding_txid": recovery["funding_txid"],
+        "locktime": swap.locktime,
+        "quote": recovery["quote"],
+    }
+    spenders = chain.spending_txs(
+        swap=swap, funding_txid=recovery["funding_txid"], funding_vout=recovery["funding_vout"])
+    for tx in spenders:
+        preimage = SwapManager.extract_preimage(swap, tx)
+        if preimage is None:
+            continue
+        summary["claim_txid"] = tx.txid()
+        summary["preimage"] = preimage.hex()
+        log(f"the lockup output was claimed by {tx.txid()}, settling mint quote {recovery['quote']}")
+        settle_mint_quote(
+            cli=cli, quote_id=recovery["quote"], preimage=preimage, log=log,
+            chain=chain, settle_deadline=recovery.get("settle_deadline"), interval=interval)
+        summary["status"] = "claimed"
+        summary["ecash_amount_sat"] = cli.mint(recovery["quote"]).get("amount")
+        return summary
+    if spenders:
+        summary["status"] = "spent"
+        summary["spent_by"] = [tx.txid() for tx in spenders]
+        log(f"the lockup output was already spent without revealing the preimage: {summary['spent_by']}")
+        return summary
+    current_height = chain.height()
+    if current_height < swap.locktime:
+        raise SwapAbort(
+            f"onchain locktime {swap.locktime} not reached, current height {current_height}, "
+            f"refund is possible in {swap.locktime - current_height} blocks")
+    refund_tx = chain.build_refund_tx(swap=swap, recovery=recovery)
+    if refund_tx is None or not refund_tx.is_complete():
+        raise SwapAbort("could not sign the refund tx")
+    summary["status"] = "refunded"
+    summary["refund_txid"] = refund_tx.txid()
+    summary["height"] = current_height
+    log(f"broadcasting refund tx {refund_tx.txid()} for swap {payment_hash.hex()}")
+    chain.broadcast(refund_tx)
+    return summary
+
+
+def add_common_arguments(parser):
+    parser.add_argument("--wallet", help="onchain wallet path (default: the datadir default wallet)")
+    parser.add_argument("--password", default=None, help="wallet password")
+    parser.add_argument("--swapper", default=DEFAULT_SWAPSERVER, help="swapserver base URL")
+    parser.add_argument("--poll-interval", type=float, default=5, help="seconds between polls")
+    parser.add_argument("--ready-timeout", type=float, default=120, help="seconds to wait for network and wallet sync")
+    network = parser.add_mutually_exclusive_group()
+    network.add_argument("--regtest", action="store_true", help="use regtest (default)")
+    network.add_argument("--testnet", action="store_true", help="use testnet")
+    network.add_argument("--mainnet", action="store_true", help="use mainnet")
+
+
+def add_cashu_arguments(parser):
+    parser.add_argument("--mint", default=DEFAULT_MINT, help="mint base URL")
+    parser.add_argument("--cli", default=DEFAULT_CLI, help="path to the cashu bolt11_hold cli")
+    parser.add_argument("--cltv", type=int, default=DEFAULT_CLTV, help="invoice min_final_cltv_expiry_delta")
+
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(
+        description=(
+            "Send onchain BTC to an Electrum swapserver and receive Cashu ecash. "
+            "The mint creates a bolt11_hold invoice for the swap payment hash and settles it "
+            "with the preimage revealed by the swapserver claim transaction."
+        ),
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+    swap = commands.add_parser("swap", help="run a swap")
+    swap.add_argument("--amount-sat", type=int, required=True, help="invoice amount in sat")
+    swap.add_argument("--hold-timeout", type=float, default=600, help="seconds to wait for HELD")
+    swap.add_argument("--claim-timeout", type=float, default=3600, help="wall-clock limit for the claim wait")
+    add_cashu_arguments(swap)
+    add_common_arguments(swap)
+    refund = commands.add_parser(
+        "refund", help="settle a claim or refund a funded swap at its locktime")
+    refund.add_argument("--recovery", required=True, help="recovery json file written by the swap command")
+    add_cashu_arguments(refund)
+    add_common_arguments(refund)
+    return parser.parse_args(argv)
+
+
+def start_daemon(args, log):
+    if args.mainnet:
+        chain_name = "mainnet"
+    elif args.testnet:
+        chain_name = "testnet"
+    else:
+        chain_name = "regtest"
+    config = SimpleConfig({chain_name: True})
+    config.get_selected_chain().set_as_network()
+    daemon = Daemon(config, listen_jsonrpc=False)
+    wallet_path = args.wallet or config.get_fallback_wallet_path()
+    if not Path(wallet_path).exists():
+        log(f"creating onchain wallet {wallet_path}")
+        create_new_wallet(path=wallet_path, config=config, password=args.password)
+    wallet = daemon.load_wallet(wallet_path, password=args.password, upgrade=True)
+    if wallet is None:
+        raise SwapAbort(f"could not open wallet {wallet_path}")
+    wait_for_ready(
+        network=daemon.network, wallet=wallet, log=log,
+        timeout=args.ready_timeout, interval=args.poll_interval)
+    chain = ElectrumChain(
+        network=daemon.network, wallet=wallet, password=args.password,
+        poll_interval=args.poll_interval, log=log)
+    return daemon, wallet_path, chain
+
+
+def main(argv=None):
+    args = parse_args(argv)
+
+    def log(message):
+        print(message, file=sys.stderr, flush=True)
+
+    daemon = None
+    loop, stopping_fut, loop_thread = create_and_start_event_loop()
+    try:
+        daemon, wallet_path, chain = start_daemon(args, log)
+        cli = CashuCli(path=args.cli, mint_url=args.mint, cltv=args.cltv)
+        if args.command == "refund":
+            summary = run_refund(
+                recovery=load_recovery(args.recovery), chain=chain, cli=cli, log=log,
+                interval=args.poll_interval)
+        else:
+            summary = run_swap(
+                amount_sat=args.amount_sat,
+                server=HttpSwapServer(network=daemon.network, url=args.swapper),
+                cli=cli,
+                chain=chain,
+                log=log,
+                recovery_dir=Path(wallet_path).parent / RECOVERY_DIRNAME,
+                hold_timeout=args.hold_timeout,
+                claim_timeout=args.claim_timeout,
+                poll_interval=args.poll_interval,
+            )
+        print(json.dumps(summary))
+    except Exception as e:
+        if getattr(e, "details", None):
+            print(json.dumps({**e.details, "status": "failed", "error": str(e)}))
+        print(f"swap failed: {e}", file=sys.stderr)
+        return 1
+    finally:
+        try:
+            if daemon is not None:
+                asyncio.run_coroutine_threadsafe(daemon.stop(), daemon.asyncio_loop).result(timeout=30)
+        finally:
+            loop.call_soon_threadsafe(stopping_fut.set_result, None)
+            loop_thread.join()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
