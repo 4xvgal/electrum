@@ -388,13 +388,15 @@ class SwapApp(App):
             return "[b]HELD[/b]\n[dim]waiting for the mint[/dim]"
         margin = self.state.held_margin()
         accepted = self.state.find("checks_passed")
-        color = "green" if accepted is not None else "red"
+        pending = accepted is None and self.state.phase() not in ("aborted", "failed")
+        color = "yellow" if pending else ("green" if accepted is not None else "red")
         margin_text = "unknown" if margin is None else f"{margin:+d}"
+        label = " checking" if pending else ""
         lines = [
             "[b]HELD[/b]",
             f"settle_deadline {held.get('settle_deadline')}",
             f"locktime        {held.get('locktime')}",
-            f"margin          [{color}]{margin_text}[/{color}]",
+            f"margin          [{color}]{margin_text}{label}[/{color}]",
         ]
         if accepted is not None:
             lines.append(f"[{color}]safe to fund, accepted margin {accepted.get('margin'):+d}[/{color}]")

@@ -114,6 +114,28 @@ async def test_abort_scenario():
 
 
 @pytest.mark.asyncio
+async def test_held_margin_pending_is_yellow(tmp_path):
+    events = tmp_path / "pending.jsonl"
+    events.write_text(
+        '{"event": "started"}\n'
+        '{"event": "swap_requested"}\n'
+        '{"event": "quote_created"}\n'
+        '{"event": "held", "settle_deadline": 1225, "locktime": 843}\n',
+        encoding="utf-8",
+    )
+    app = tui.SwapApp(replay=events, speed=0)
+    async with app.run_test(size=SIZE) as pilot:
+        await pilot.pause()
+        assert app.state.phase() == "running"
+        held = text(app, "#held")
+        assert "+382" in held
+        assert "checking" in held
+        assert "yellow" in held
+        assert "red" not in held
+        assert "green" not in held
+
+
+@pytest.mark.asyncio
 async def test_replay_streams_steps():
     app = tui.SwapApp(replay=FIXTURES / "happy.jsonl", speed=400)
     async with app.run_test(size=SIZE) as pilot:
