@@ -1,0 +1,4 @@
+textual==8.2.8
+pytest==8.4.2
+pytest-asyncio==1.5.0
+pytest-textual-snapshot==1.1.0

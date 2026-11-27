@@ -27,7 +27,7 @@ function wait_until_lnd_invoice_state()
 
 poc_electrum=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 poc_root=$(cd "$poc_electrum/.." && pwd)
-poc_events=${POC_STACK_STATE:-/tmp/poc-stack}/run/events-$$.jsonl
+poc_events=${POC_EVENTS_FILE:-${POC_STACK_STATE:-/tmp/poc-stack}/run/events-$$.jsonl}
 mkdir -p "$(dirname "$poc_events")"
 : > "$poc_events"
 poc_user_dir=/tmp/poc-user
