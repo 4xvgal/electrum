@@ -37,6 +37,9 @@ DEFAULT_SWAPSERVER = "http://127.0.0.1:8000"
 DEFAULT_MINT = "http://127.0.0.1:3338"
 DEFAULT_CLI = "bolt11-hold-mint"
 DEFAULT_CLTV = 432
+MINT_INFO_PATH = "/v1/info"
+MINT_METHOD = "bolt11_hold"
+MINT_AUTO_SETTLE_OPTION = "auto_settle_onchain"
 SETTLE_SAFETY_MARGIN_BLOCKS = 22
 RECOVERY_DIRNAME = "bolt11_hold_swaps"
 WATCH_SUFFIX = ".watch.json"
@@ -94,6 +97,48 @@ def check_swap_costs(*, incoming_sat, outgoing_sat):
         raise SwapAbort(f"total swap costs are insane: {costs_ratio=}, {costs_abs=} sat")
     if costs_abs > 1_000_000 and costs_ratio > 0.15:
         raise SwapAbort(f"total swap costs are insane: {costs_ratio=}, {costs_abs=} sat")
+
+
+def mint_advertises_auto_settle(mint_info):
+    if not isinstance(mint_info, dict):
+        return False
+    nuts = mint_info.get("nuts")
+    if not isinstance(nuts, dict):
+        return False
+    settings = nuts.get("4")
+    if not isinstance(settings, dict):
+        return False
+    methods = settings.get("methods")
+    if not isinstance(methods, list):
+        return False
+    for method in methods:
+        if not isinstance(method, dict) or method.get("method") != MINT_METHOD:
+            continue
+        options = method.get("options")
+        return isinstance(options, dict) and options.get(MINT_AUTO_SETTLE_OPTION) is True
+    return False
+
+
+def require_mint_auto_settle(mint_info):
+    if mint_advertises_auto_settle(mint_info):
+        return
+    raise SwapAbort(
+        f"the mint does not advertise {MINT_AUTO_SETTLE_OPTION} true for {MINT_METHOD} in "
+        f"{MINT_INFO_PATH}, so it will not settle the quote from the lockup; run without "
+        "--mint-auto-settle and settle the quote with bolt11_hold_watcher.py")
+
+
+def fetch_mint_info(*, network, mint_url):
+    url = f"{mint_url.rstrip('/')}{MINT_INFO_PATH}"
+    try:
+        raw = network.run_from_another_thread(
+            network.async_send_http_on_proxy("get", url, timeout=30))
+        mint_info = json.loads(raw)
+    except Exception as e:
+        raise SwapAbort(f"could not read the mint info at {url}: {e}") from e
+    if not isinstance(mint_info, dict):
+        raise SwapAbort(f"the mint info at {url} is not a JSON object")
+    return mint_info
 
 
 def expected_onchain_amount(*, amount_sat, pairs):
@@ -449,9 +494,13 @@ def run_swap(
     poll_interval=5,
     exit_after_broadcast=False,
     mint_auto_settle=False,
+    mint_info=None,
 ):
     summary = {}
     try:
+        if mint_auto_settle:
+            require_mint_auto_settle(mint_info)
+
         refund_privkey = crandom.get_rand_bytes(32)
         refund_pubkey = ECPrivkey(refund_privkey).get_public_key_bytes(compressed=True)
 
@@ -769,6 +818,9 @@ def main(argv=None):
                 recovery=load_recovery(args.recovery), chain=chain, cli=cli, log=log,
                 interval=args.poll_interval)
         else:
+            mint_info = None
+            if args.mint_auto_settle:
+                mint_info = fetch_mint_info(network=daemon.network, mint_url=cli.mint_url)
             summary = run_swap(
                 amount_sat=args.amount_sat,
                 server=HttpSwapServer(network=daemon.network, url=args.swapper),
@@ -782,6 +834,7 @@ def main(argv=None):
                 poll_interval=args.poll_interval,
                 exit_after_broadcast=args.exit_after_broadcast,
                 mint_auto_settle=args.mint_auto_settle,
+                mint_info=mint_info,
             )
         print(json.dumps(summary))
     except Exception as e:

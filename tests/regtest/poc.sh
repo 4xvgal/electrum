@@ -284,7 +284,11 @@ if BOLT11_HOLD_CLI_DIR=$poc_user_dir/cli $poc_cli quote http://127.0.0.1:3338 $p
     echo "the mint accepted a lockup script for another payment hash"
     exit 1
 fi
-echo "the cli quote with a lockup script for another payment hash failed: $(cat $lockup_err)"
+if ! grep -q 'Lockup script is invalid or not supported' $lockup_err; then
+    echo "the cli quote failed without the 20017 detail: $(cat $lockup_err)"
+    exit 1
+fi
+echo "the cli quote with a lockup script for another payment hash failed with 20017: $(cat $lockup_err)"
 pubkey=$($poc_cli pubkey 0000000000000000000000000000000000000000000000000000000000000003)
 code=$(curl -sS --max-time 10 -o $poc_user_dir/lockup-error.json -w '%{http_code}' \
     -X POST http://127.0.0.1:3338/v1/mint/quote/bolt11_hold -H 'Content-Type: application/json' \

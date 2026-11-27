@@ -47,6 +47,17 @@ DUST_TXID = "ab" * 32
 OTHER_TXID = "11" * 32
 REFUND_TXID = "dd" * 32
 SELF_REFUND_TXID = "ee" * 32
+AUTO_SETTLE_MINT_INFO = {
+    "nuts": {"4": {"methods": [
+        {"method": "bolt11", "unit": "sat", "options": {"description": True}},
+        {"method": "bolt11_hold", "unit": "sat", "options": {"auto_settle_onchain": True}},
+    ]}},
+}
+NO_AUTO_SETTLE_MINT_INFO = {
+    "nuts": {"4": {"methods": [
+        {"method": "bolt11_hold", "unit": "sat", "options": {"auto_settle_onchain": False}},
+    ]}},
+}
 
 
 class FakePrevout:
@@ -233,6 +244,25 @@ class PreimageTests(unittest.TestCase):
             swap_script.extract_preimage(make_swap(), claim)
 
 
+class MintInfoTests(unittest.TestCase):
+
+    def test_reads_the_advertised_auto_settle_option(self):
+        self.assertTrue(swap_script.mint_advertises_auto_settle(AUTO_SETTLE_MINT_INFO))
+        swap_script.require_mint_auto_settle(AUTO_SETTLE_MINT_INFO)
+
+    def test_refuses_a_mint_that_does_not_advertise_auto_settle(self):
+        for mint_info in (
+                NO_AUTO_SETTLE_MINT_INFO,
+                {"nuts": {"4": {"methods": [{"method": "bolt11_hold", "unit": "sat"}]}}},
+                {"nuts": {"4": {"methods": [{"method": "bolt11", "options": {"description": True}}]}}},
+                {"nuts": {}},
+                {},
+                None):
+            self.assertFalse(swap_script.mint_advertises_auto_settle(mint_info), mint_info)
+            with self.assertRaises(swap_script.SwapAbort):
+                swap_script.require_mint_auto_settle(mint_info)
+
+
 class MockServer:
 
     def __init__(self, *, pairs, onchain_amount_sat=ONCHAIN_AMOUNT_SAT):
@@ -350,13 +380,14 @@ class MockChain:
 class MockSwap:
 
     def __init__(self, *, settle_deadline=SETTLE_DEADLINE, settle_failures=0, chain=None, claim_timeout=3600,
-                 exit_after_broadcast=False, mint_auto_settle=False):
+                 exit_after_broadcast=False, mint_auto_settle=False, mint_info=None):
         self.server = MockServer(pairs=CostTests.PAIRS)
         self.cli = MockCli(settle_deadline=settle_deadline, settle_failures=settle_failures)
         self.chain = chain or MockChain(txs={CLAIM_TXID: claim_tx()})
         self.claim_timeout = claim_timeout
         self.exit_after_broadcast = exit_after_broadcast
         self.mint_auto_settle = mint_auto_settle
+        self.mint_info = AUTO_SETTLE_MINT_INFO if mint_info is None else mint_info
         self.recovery_dir = Path(tempfile.mkdtemp()) / swap_script.RECOVERY_DIRNAME
 
     def run(self):
@@ -373,6 +404,7 @@ class MockSwap:
             poll_interval=0,
             exit_after_broadcast=self.exit_after_broadcast,
             mint_auto_settle=self.mint_auto_settle,
+            mint_info=self.mint_info,
         )
 
     def recovery_file(self):
@@ -424,6 +456,17 @@ class MockSwapTests(unittest.TestCase):
         harness = MockSwap()
         harness.run()
         self.assertIsNone(harness.cli.lockup_script)
+
+    def test_refuses_before_any_quote_when_the_mint_does_not_advertise_auto_settle(self):
+        harness = MockSwap(
+            mint_auto_settle=True, exit_after_broadcast=True, mint_info=NO_AUTO_SETTLE_MINT_INFO)
+        with self.assertRaises(swap_script.SwapAbort) as error:
+            harness.run()
+        self.assertIn("auto_settle_onchain", str(error.exception))
+        self.assertEqual([], harness.cli.calls)
+        self.assertEqual([], harness.server.calls)
+        self.assertEqual([], harness.chain.broadcast_txs)
+        self.assertFalse(harness.recovery_file().exists())
 
     def test_the_user_can_go_offline_when_the_mint_auto_settles(self):
         harness = MockSwap(exit_after_broadcast=True, mint_auto_settle=True)
