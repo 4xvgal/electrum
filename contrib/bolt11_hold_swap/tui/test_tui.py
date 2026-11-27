@@ -520,7 +520,8 @@ async def test_paced_events_highlight_and_flash_the_acting_card(tmp_path):
         assert app.query_one("#client", Static).has_class("acting")
         assert app.query_one("#client", Static).has_class("flash")
         assert not app.query_one("#bob", Static).has_class("acting")
-        assert "LN out 400,000 sat" in text(app, "#bob")
+        assert "LN out \u2014" in text(app, "#bob")
+        assert "knows: \u2014" in text(app, "#bob")
 
 
 def test_auto_mint_watches_the_lockup_while_it_waits():
@@ -547,3 +548,54 @@ def test_refunded_row_is_a_chain_hop_for_the_client():
     assert tui.CHAIN in rows[-1]["text"]
     assert tui.acting_cards(state) == {"client"}
     assert f"lockup {tui.UNLOCKED} refunded" in "\n".join(tui.client_lines(state))
+
+
+def started_only():
+    state = tui.SwapState()
+    state.add({"event": "started", "amount_sat": 400000, "auto_settle": False,
+               "exit_after_broadcast": False})
+    return state
+
+
+def card_text(state, name):
+    return next(panel["lines"] for panel in tui.card_panels(state) if panel["id"] == name)
+
+
+def test_cards_after_only_started_know_and_hold_nothing():
+    state = started_only()
+    client = card_text(state, "client")
+    bob = card_text(state, "bob")
+    mint = card_text(state, "mint")
+    assert client[0] == "on-chain \u2014"
+    assert client[1] == "ecash \u2014"
+    assert client[2] == "lockup \u2014 none"
+    assert client[3] == "knows: \u2014"
+    assert client[4] == "[green]ONLINE[/green]"
+    assert bob[0] == "LN out \u2014"
+    assert bob[1] == "lockup \u2014"
+    assert bob[2] == "knows: \u2014"
+    assert bob[3] == "waiting swap"
+    assert mint[0] == "issued \u2014"
+    assert mint[1] == "HTLC \u2014 waiting"
+    assert mint[2] == "knows: \u2014"
+    assert mint[3] == "\u2014"
+
+
+def test_cards_before_the_first_event_are_idle():
+    cards = {panel["id"]: panel["lines"] for panel in tui.card_panels(tui.SwapState())}
+    assert cards["client"][3:] == ["knows: \u2014", "\u2014", ""]
+    assert cards["bob"][0] == "LN out \u2014"
+    assert cards["mint"][3] == "\u2014"
+
+
+def test_knowledge_follows_the_events():
+    assert card_text(started_only(), "client")[3] == "knows: \u2014"
+    after_request = state_of("happy", upto=3)
+    assert card_text(after_request, "client")[3] == "knows: H"
+    assert card_text(after_request, "bob")[2] == "knows: P (secret), H"
+    assert card_text(after_request, "mint")[2] == "knows: \u2014"
+    after_quote = state_of("happy", upto=4)
+    assert card_text(after_quote, "mint")[2] == "knows: H"
+    final = state_of("happy")
+    assert card_text(final, "client")[3] == "knows: H, P"
+    assert card_text(final, "mint")[2] == "H \u2192 P \u2713 (client)"

@@ -315,9 +315,13 @@ class PacingQueue:
 
 
 def client_lines(state):
+    onchain = state.balance(0)
+    ecash = state.ecash_current()
     lines = [
-        f"on-chain {fmt_sat(state.balance(0))} {fmt_delta(state.delta(0))}",
-        f"ecash {fmt_sat(state.ecash_current())} {fmt_delta(state.ecash_delta())}",
+        f"on-chain {fmt_sat(onchain)} {fmt_delta(state.delta(0))}"
+        if onchain is not None else "on-chain \u2014",
+        f"ecash {fmt_sat(ecash)} {fmt_delta(state.ecash_delta())}"
+        if ecash is not None else "ecash \u2014",
     ]
     if "claimed" in state.names:
         lines.append(f"lockup {UNLOCKED} claimed by bob")
@@ -329,13 +333,21 @@ def client_lines(state):
         lines.append("lockup \u2014 never funded")
     else:
         lines.append("lockup \u2014 none")
-    lines.append("knows: H, P" if state.knows_p() else "knows: H")
+    lines.append(client_knows(state))
     lines.append(client_status(state))
     lines.append(client_note(state))
     return lines
 
 
+def client_knows(state):
+    if "swap_requested" not in state.names:
+        return "knows: \u2014"
+    return "knows: H, P" if state.knows_p() else "knows: H"
+
+
 def client_status(state):
+    if "started" not in state.names:
+        return "\u2014"
     if "offline" in state.names:
         return "[yellow]OFFLINE \U0001f4a4[/yellow]"
     if state.phase() == "done":
@@ -369,7 +381,8 @@ def client_note(state):
 
 def bob_lines(state):
     amount = state.amount_sat()
-    ln_out = fmt_sat(amount) if amount is not None else "\u2014"
+    sent = "held" in state.names and amount is not None
+    ln_out = fmt_sat(amount) if sent else "\u2014"
     lines = [f"LN out {ln_out}"]
     if "claimed" in state.names:
         lines.append(f"lockup {UNLOCKED} claimed")
@@ -377,8 +390,11 @@ def bob_lines(state):
         lines.append(f"lockup {LOCKED} {fmt_sat(state.funded_amount())}")
     else:
         lines.append("lockup \u2014")
-    lines.append("knows: P (secret)" if amount is not None else "knows: \u2014")
-    if state.cancelled():
+    lines.append(
+        "knows: P (secret), H" if "swap_requested" in state.names else "knows: \u2014")
+    if "started" not in state.names:
+        lines.append("\u2014")
+    elif state.cancelled():
         lines.append("[red]quote cancelled[/red]")
     elif "claimed" in state.names:
         lines.append("[green]claimed[/green]")
@@ -411,8 +427,10 @@ def mint_lines(state):
     if "claimed" in state.names or settled is not None:
         by = settled.get("by") if settled else (state.settles_by() or "bob")
         lines.append(f"H \u2192 P \u2713 ({by})")
-    else:
+    elif "quote_created" in state.names:
         lines.append("knows: H")
+    else:
+        lines.append("knows: \u2014")
     if state.cancelled():
         lines.append("[red]CANCELLED[/red]")
     elif "settled" in state.names:
@@ -424,8 +442,10 @@ def mint_lines(state):
             lines.append("[yellow]\U0001f441 WATCHING lockup[/yellow]")
         else:
             lines.append(f"HELD, deadline {held.get('settle_deadline')}")
-    else:
+    elif "quote_created" in state.names:
         lines.append("waiting HTLC")
+    else:
+        lines.append("\u2014")
     lines.append("")
     lines.append("")
     return lines
