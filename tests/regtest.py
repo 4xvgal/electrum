@@ -132,6 +132,18 @@ class TestLightningSwapserverLnd(TestLightning):
         self.run_shell(['swapserver_lnd_channel'])
 
 
+class TestLightningSwapserverLndHold(TestLightning):
+    agents = {
+        'alice': SWAPSERVER_AGENTS['alice'],
+        'bob': {**SWAPSERVER_AGENTS['bob'], 'test_force_mpp': 'true', 'test_force_disable_mpp': 'false'},
+        'lnd': {},
+    }
+
+    @unittest.skipUnless(LND_AVAILABLE, f"docker or image {LND_DOCKER_IMAGE} not available")
+    def test_swapserver_lnd_hold_invoice(self):
+        self.run_shell(['swapserver_lnd_hold_invoice'], timeout=60)
+
+
 class TestLightningWatchtower(TestLightning):
     agents = {
         'alice': {

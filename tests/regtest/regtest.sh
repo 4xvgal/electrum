@@ -291,6 +291,49 @@ function wait_until_peer_connected()
     printf "\n"
 }
 
+function wait_until_lnd_invoice_state()
+{
+    msg="wait until lnd invoice $1 is $2"
+    declare -i timeout_sec=30
+    declare -i elapsed_sec=0
+
+    while [[ $(lnd_cli lookupinvoice $1 2> /dev/null | jq -r '.state') != "$2" ]]; do
+        if ((elapsed_sec > timeout_sec)); then
+            printf "Timeout of %i s exceeded\n" "$elapsed_sec"
+            lnd_cli lookupinvoice $1 || true
+            exit 1
+        fi
+        sleep 1
+        elapsed_sec=$((elapsed_sec + 1))
+        msg="$msg."
+        printf "$msg\r"
+    done
+    printf "\n"
+}
+
+function swapserver_lnd_open_channel()
+{
+    wait_for_balance bob 1
+    echo "lnd connects to swapserver"
+    bob_node=$($bob nodeid)
+    bob_pubkey=${bob_node%%@*}
+    lnd_pubkey=$(lnd_cli getinfo | jq -r ".identity_pubkey")
+    lnd_cli connect $bob_node
+    wait_until_peer_connected bob $lnd_pubkey
+    echo "swapserver opens channel to lnd"
+    channel=$($bob open_channel $lnd_pubkey 0.05 --password='')
+    echo "channel outpoint: $channel"
+    new_blocks 3
+    wait_until_channel_open bob
+    wait_until_lnd_channel_active $bob_pubkey
+}
+
+function new_lnd_hold_invoice()
+{
+    read hold_preimage hold_hash < <(python3 -c 'import hashlib, os; p = os.urandom(32); print(p.hex(), hashlib.sha256(p).hexdigest())')
+    hold_invoice=$(lnd_cli addholdinvoice $hold_hash --amt=100000 --cltv_expiry_delta=432 | jq -r ".payment_request")
+}
+
 if [[ ${2:-} == "lnd" ]]; then
     case $1 in
         init) lnd_init ;;
@@ -429,20 +472,56 @@ fi
 
 
 if [[ $1 == "swapserver_lnd_channel" ]]; then
-    wait_for_balance bob 1
-    echo "lnd connects to swapserver"
-    bob_node=$($bob nodeid)
-    bob_pubkey=${bob_node%%@*}
-    lnd_pubkey=$(lnd_cli getinfo | jq -r ".identity_pubkey")
-    lnd_cli connect $bob_node
-    wait_until_peer_connected bob $lnd_pubkey
-    echo "swapserver opens channel to lnd"
-    channel=$($bob open_channel $lnd_pubkey 0.05 --password='')
-    echo "channel outpoint: $channel"
-    new_blocks 3
-    wait_until_channel_open bob
-    wait_until_lnd_channel_active $bob_pubkey
+    swapserver_lnd_open_channel
     lnd_cli listchannels | jq '.channels[] | {remote_pubkey, local_balance, remote_balance, active}'
+fi
+
+
+if [[ $1 == "swapserver_lnd_hold_invoice" ]]; then
+    swapserver_lnd_open_channel
+    new_lnd_hold_invoice
+    echo "bob pays lnd hold invoice"
+    $bob lnpay $hold_invoice > /tmp/bob/lnd_hold_lnpay.json 2> /tmp/bob/lnd_hold_lnpay.err &
+    lnpay_pid=$!
+    wait_until_lnd_invoice_state $hold_hash ACCEPTED
+    inv=$(lnd_cli lookupinvoice $hold_hash)
+    echo "$inv" | jq '{state, htlc_count: ([.htlcs[] | select(.state == "ACCEPTED")] | length), htlcs: [.htlcs[] | {expiry_height, amt_msat, state}]}'
+    echo "$inv" | jq -e '[.htlcs[] | select(.state == "ACCEPTED")] | length >= 2' > /dev/null
+    tip_height=$($bitcoin_cli getblockcount)
+    for expiry_height in $(echo "$inv" | jq -r '.htlcs[] | select(.state == "ACCEPTED") | .expiry_height'); do
+        if ((expiry_height < tip_height + 432)); then
+            echo "htlc expiry_height $expiry_height is below $((tip_height + 432))"
+            exit 1
+        fi
+    done
+    echo "lnd settles hold invoice"
+    lnd_cli settleinvoice $hold_preimage
+    wait_until_lnd_invoice_state $hold_hash SETTLED
+    lnd_cli lookupinvoice $hold_hash | jq '{state, settle_date, htlcs: [.htlcs[] | {expiry_height, amt_msat, state}]}'
+    wait $lnpay_pid || true
+    jq '{success, preimage}' /tmp/bob/lnd_hold_lnpay.json
+    if ! jq -e --arg p "$hold_preimage" '.success and .preimage == $p' /tmp/bob/lnd_hold_lnpay.json > /dev/null; then
+        echo "bob's payment did not succeed with preimage $hold_preimage"
+        cat /tmp/bob/lnd_hold_lnpay.json
+        exit 1
+    fi
+    echo "lnd cancels accepted hold invoice"
+    new_lnd_hold_invoice
+    $bob lnpay $hold_invoice --timeout 10 > /tmp/bob/lnd_hold_cancel.json 2> /tmp/bob/lnd_hold_cancel.err &
+    lnpay_pid=$!
+    wait_until_lnd_invoice_state $hold_hash ACCEPTED
+    lnd_cli cancelinvoice $hold_hash
+    wait_until_lnd_invoice_state $hold_hash CANCELED
+    wait $lnpay_pid || true
+    inv=$(lnd_cli lookupinvoice $hold_hash)
+    echo "$inv" | jq '{state, htlcs: [.htlcs[] | {expiry_height, amt_msat, state}]}'
+    echo "$inv" | jq -e '[.htlcs[] | select(.state != "CANCELED")] | length == 0' > /dev/null
+    jq '{success, preimage}' /tmp/bob/lnd_hold_cancel.json
+    if ! jq -e '.success == false' /tmp/bob/lnd_hold_cancel.json > /dev/null; then
+        echo "bob's payment to the canceled invoice did not fail"
+        cat /tmp/bob/lnd_hold_cancel.json
+        exit 1
+    fi
 fi
 
 
