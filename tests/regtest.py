@@ -247,7 +247,7 @@ POC_STACK_AVAILABLE = _poc_stack_available()
     POC_STACK_AVAILABLE and os.environ.get('POC_E2E'),
     "set POC_E2E=1 and run 'POC_E2E=1 ./env/bin/python -m unittest tests.regtest.TestBolt11HoldSwap' "
     f"on its own; it reuses or brings up the bolt11_hold stack in {POC_ROOT} and leaves it up "
-    "for the next run. Single cases: scripts/poc-case.sh happy|offline|held|abort|m1"
+    "for the next run. Single cases: scripts/poc-case.sh happy|auto|offline|held|abort|m1"
 )
 class TestBolt11HoldSwap(RegtestShell):
 
@@ -276,3 +276,6 @@ class TestBolt11HoldSwap(RegtestShell):
 
     def test_user_offline_swap_is_settled_by_the_watcher(self):
         self.run_case('offline')
+
+    def test_mint_settles_the_lockup_without_a_watcher(self):
+        self.run_case('auto')

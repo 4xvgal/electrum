@@ -261,9 +261,11 @@ class CashuCli:
             raise SwapAbort(f"cashu cli failed: {' '.join(command)}: {result.stderr.strip()}")
         return json.loads(result.stdout)
 
-    def quote(self, payment_hash, amount_sat):
-        return self._run(
-            "quote", self.mint_url, payment_hash.hex(), str(amount_sat), "--cltv", str(self.cltv))
+    def quote(self, payment_hash, amount_sat, lockup_script=None):
+        args = ["quote", self.mint_url, payment_hash.hex(), str(amount_sat), "--cltv", str(self.cltv)]
+        if lockup_script is not None:
+            args += ["--lockup-script", lockup_script.hex()]
+        return self._run(*args)
 
     def status(self, quote_id):
         return self._run("status", quote_id)
@@ -446,6 +448,7 @@ def run_swap(
     claim_timeout=3600,
     poll_interval=5,
     exit_after_broadcast=False,
+    mint_auto_settle=False,
 ):
     summary = {}
     try:
@@ -498,10 +501,15 @@ def run_swap(
             lockup_address=lockup_address,
         )
 
-        quote = cli.quote(payment_hash, amount_sat)
+        quote = cli.quote(
+            payment_hash, amount_sat, lockup_script=redeem_script if mint_auto_settle else None)
         quote_id = quote["quote"]
         summary["quote"] = quote_id
-        log(f"created mint quote {quote_id} for {amount_sat} sat, sending the invoice to the swapserver")
+        if mint_auto_settle:
+            log(f"created mint quote {quote_id} for {amount_sat} sat with the lockup script, "
+                "so the mint settles it from the onchain claim")
+        else:
+            log(f"created mint quote {quote_id} for {amount_sat} sat, sending the invoice to the swapserver")
         server.send("addswapinvoice", {"invoice": quote["bolt11"], "refundPublicKey": refund_pubkey.hex()})
 
         status = wait_for_held(cli=cli, quote_id=quote_id, log=log, timeout=hold_timeout, interval=poll_interval)
@@ -547,9 +555,14 @@ def run_swap(
 
         if exit_after_broadcast:
             summary["status"] = "funded"
-            log(
-                f"exiting after the funding broadcast; settle mint quote {quote_id} with "
-                "bolt11_hold_watcher.py, then mint it with the cashu cli")
+            if mint_auto_settle:
+                log(
+                    f"exiting after the funding broadcast; the mint settles mint quote {quote_id} "
+                    "from the lockup, mint it later with the cashu cli")
+            else:
+                log(
+                    f"exiting after the funding broadcast; settle mint quote {quote_id} with "
+                    "bolt11_hold_watcher.py, then mint it with the cashu cli")
             return summary
 
         claim_tx, preimage = wait_for_claim(
@@ -669,6 +682,9 @@ def parse_args(argv):
     swap.add_argument(
         "--exit-after-broadcast", action="store_true",
         help="exit after broadcasting the funding tx, leaving the settle to bolt11_hold_watcher.py")
+    swap.add_argument(
+        "--mint-auto-settle", action="store_true",
+        help="send the lockup script to the mint, which settles the quote from the onchain claim")
     add_cashu_arguments(swap)
     add_common_arguments(swap)
     refund = commands.add_parser(
@@ -765,6 +781,7 @@ def main(argv=None):
                 claim_timeout=args.claim_timeout,
                 poll_interval=args.poll_interval,
                 exit_after_broadcast=args.exit_after_broadcast,
+                mint_auto_settle=args.mint_auto_settle,
             )
         print(json.dumps(summary))
     except Exception as e:

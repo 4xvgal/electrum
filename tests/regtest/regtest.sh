@@ -1008,6 +1008,12 @@ if [[ $1 == "bolt11_hold_swap_deadline" ]]; then
 fi
 
 
+if [[ $1 == "bolt11_hold_swap_auto" ]]; then
+    export PATH=$poc_electrum/env/bin:$PATH
+    poc_case_auto
+fi
+
+
 if [[ $1 == "bolt11_hold_swap_offline" ]]; then
     export PATH=$poc_electrum/env/bin:$PATH
     poc_case_offline

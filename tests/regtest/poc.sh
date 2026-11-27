@@ -173,6 +173,33 @@ function poc_wait_for_quote_state()
     done
 }
 
+function poc_processor_log()
+{
+    printf '%s\n' "${POC_STACK_STATE:-/tmp/poc-stack}/payment-processor.log"
+}
+
+function poc_wait_for_quote_state_mined()
+{
+    local quote=$1 expected=$2 timeout=${3:-120} start=$SECONDS state
+    while true; do
+        state=$(poc_quote_status $quote | jq -r '.hold_state // empty')
+        if [[ $state == "$expected" ]]; then
+            return 0
+        fi
+        if ((SECONDS - start > timeout)); then
+            echo "mint quote $quote stayed $state, not $expected, for $((SECONDS - start)) s"
+            return 1
+        fi
+        new_blocks 1
+        sleep 1
+    done
+}
+
+function poc_paid_lockup_script()
+{
+    printf '%s\n' 8201208763a914ea4beb47def8492389a1e16634795441e1b8724588210311111111111111111111111111111111111111111111111111111111111111116775022003b1752102222222222222222222222222222222222222222222222222222222222222222268ac
+}
+
 function poc_case_swap()
 {
 poc_stack restart-mint
@@ -240,6 +267,79 @@ if [[ $balance_before != $balance_after ]]; then
     exit 1
 fi
 echo "no funding tx was broadcast: empty mempool, no recovery file, balance unchanged at $balance_after sat"
+}
+
+function poc_case_auto()
+{
+poc_stack restart-mint
+poc_user_init
+balance_before=$(poc_user_balance_sat)
+echo "user balance before the swap: $balance_before sat"
+new_blocks 1
+payment_hash=$(python3 -c 'import os; print(os.urandom(32).hex())')
+lockup_script=$(poc_paid_lockup_script)
+lockup_err=$poc_user_dir/lockup-rejected.json
+if BOLT11_HOLD_CLI_DIR=$poc_user_dir/cli $poc_cli quote http://127.0.0.1:3338 $payment_hash $poc_swap_amount \
+    --lockup-script $lockup_script > $poc_user_dir/lockup-quote.json 2> $lockup_err; then
+    echo "the mint accepted a lockup script for another payment hash"
+    exit 1
+fi
+echo "the cli quote with a lockup script for another payment hash failed: $(cat $lockup_err)"
+pubkey=$($poc_cli pubkey 0000000000000000000000000000000000000000000000000000000000000003)
+code=$(curl -sS --max-time 10 -o $poc_user_dir/lockup-error.json -w '%{http_code}' \
+    -X POST http://127.0.0.1:3338/v1/mint/quote/bolt11_hold -H 'Content-Type: application/json' \
+    -d "{\"amount\":$poc_swap_amount,\"unit\":\"sat\",\"pubkey\":\"$pubkey\",\"payment_hash\":\"$payment_hash\",\"lockup\":{\"script\":\"$lockup_script\"}}")
+if [[ $code != 400 ]] || ! jq -e '.code == 20017' $poc_user_dir/lockup-error.json > /dev/null; then
+    echo "the mint rejected the lockup script with $code $(cat $poc_user_dir/lockup-error.json), not 400/20017"
+    exit 1
+fi
+echo "the mint rejected a lockup script for another payment hash with 20017: $(cat $poc_user_dir/lockup-error.json)"
+poc_swap --mint-auto-settle --exit-after-broadcast
+summary=$poc_user_dir/swap.json
+jq -e '.status == "funded"' $summary > /dev/null
+jq -e 'has("ecash_amount_sat") | not' $summary > /dev/null
+quote=$(jq -r '.quote' $summary)
+payment_hash=$(jq -r '.payment_hash' $summary)
+recovery=$poc_swaps_dir/$payment_hash.json
+if [[ ! -e $recovery ]]; then
+    echo "the swap exited after the broadcast without a recovery file"
+    exit 1
+fi
+jq -e --argjson amount $poc_swap_amount '.lightning_amount_sat == $amount' $recovery > /dev/null
+echo "the user went offline after the funding broadcast; no watcher runs, so the mint must settle quote $quote"
+poc_wait_for_quote_state $quote HELD 30
+funding_txid=$(jq -r '.funding_txid' $summary)
+funding_vout=$(jq -r '.funding_vout' $recovery)
+claim_txid=$(poc_lockup_spender $funding_txid $funding_vout 120)
+new_blocks 1
+$bitcoin_cli getrawtransaction $claim_txid 1 \
+    | jq -e --arg txid $funding_txid --argjson vout $funding_vout \
+        '.vin[0].txid == $txid and .vin[0].vout == $vout' > /dev/null
+echo "bob claimed the lockup: claim tx $claim_txid spends the funding outpoint $funding_txid:$funding_vout"
+poc_wait_for_quote_state_mined $quote SETTLED 120
+status=$(poc_quote_status $quote)
+echo "$status"
+echo "$status" | jq -e '.hold_state == "SETTLED"' > /dev/null
+echo "$status" | jq -e --argjson amount $poc_swap_amount '.amount_paid == $amount' > /dev/null
+processor_log=$(poc_processor_log)
+if ! grep -q "the lockup revealed the preimage; settling the held HTLCs payment_hash=$payment_hash" \
+    $processor_log; then
+    echo "the mint log $processor_log does not show the lockup auto-settle of $payment_hash"
+    exit 1
+fi
+echo "the mint settled quote $quote by itself from the lockup: $(grep -m1 "settling the held HTLCs payment_hash=$payment_hash" $processor_log)"
+minted=$(poc_mint $quote)
+jq -e --argjson amount $poc_swap_amount '.amount == $amount' <<< "$minted" > /dev/null
+echo "the user minted $(jq -r '.amount' <<< "$minted") sat ecash later"
+onchain_amount=$(jq -r '.onchain_amount_sat' $summary)
+balance_after=$(poc_user_balance_sat)
+spent=$((balance_before - balance_after))
+fee=$((spent - onchain_amount))
+echo "user balance after the swap: $balance_after sat, spent $spent sat (lockup $onchain_amount + fee $fee)"
+if ((fee <= 0 || fee > 200000)); then
+    echo "the user did not spend lockup + fee: spent $spent, lockup $onchain_amount, fee $fee"
+    exit 1
+fi
 }
 
 function poc_case_offline()

@@ -272,10 +272,11 @@ class MockCli:
         self.mint_url = "http://127.0.0.1:3338"
         self.calls = []
 
-    def quote(self, payment_hash, amount_sat):
+    def quote(self, payment_hash, amount_sat, lockup_script=None):
         self.calls.append("quote")
         assert payment_hash == PAYMENT_HASH
         assert amount_sat == AMOUNT_SAT
+        self.lockup_script = lockup_script
         return {"quote": "quote-1", "bolt11": "lnbcrt1invoice"}
 
     def status(self, quote_id):
@@ -349,12 +350,13 @@ class MockChain:
 class MockSwap:
 
     def __init__(self, *, settle_deadline=SETTLE_DEADLINE, settle_failures=0, chain=None, claim_timeout=3600,
-                 exit_after_broadcast=False):
+                 exit_after_broadcast=False, mint_auto_settle=False):
         self.server = MockServer(pairs=CostTests.PAIRS)
         self.cli = MockCli(settle_deadline=settle_deadline, settle_failures=settle_failures)
         self.chain = chain or MockChain(txs={CLAIM_TXID: claim_tx()})
         self.claim_timeout = claim_timeout
         self.exit_after_broadcast = exit_after_broadcast
+        self.mint_auto_settle = mint_auto_settle
         self.recovery_dir = Path(tempfile.mkdtemp()) / swap_script.RECOVERY_DIRNAME
 
     def run(self):
@@ -370,6 +372,7 @@ class MockSwap:
             claim_timeout=self.claim_timeout,
             poll_interval=0,
             exit_after_broadcast=self.exit_after_broadcast,
+            mint_auto_settle=self.mint_auto_settle,
         )
 
     def recovery_file(self):
@@ -411,6 +414,24 @@ class MockSwapTests(unittest.TestCase):
         self.assertEqual([FUNDING_TXID], [tx.txid() for tx in harness.chain.broadcast_txs])
         self.assertEqual(["quote", "status"], harness.cli.calls)
         self.assertEqual(str(harness.recovery_file()), summary["recovery_file"])
+
+    def test_passes_the_lockup_script_to_the_quote_when_the_mint_auto_settles(self):
+        harness = MockSwap(mint_auto_settle=True)
+        harness.run()
+        self.assertEqual(bytes.fromhex(harness.recovery()["redeem_script"]), harness.cli.lockup_script)
+
+    def test_omits_the_lockup_script_by_default(self):
+        harness = MockSwap()
+        harness.run()
+        self.assertIsNone(harness.cli.lockup_script)
+
+    def test_the_user_can_go_offline_when_the_mint_auto_settles(self):
+        harness = MockSwap(exit_after_broadcast=True, mint_auto_settle=True)
+        summary = harness.run()
+        self.assertEqual("funded", summary["status"])
+        self.assertEqual(["quote", "status"], harness.cli.calls)
+        self.assertIsNotNone(harness.cli.lockup_script)
+        self.assertEqual([FUNDING_TXID], [tx.txid() for tx in harness.chain.broadcast_txs])
 
     def test_persists_refund_material_before_broadcast(self):
         harness = MockSwap()
