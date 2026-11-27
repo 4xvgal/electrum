@@ -334,6 +334,83 @@ function new_lnd_hold_invoice()
     hold_invoice=$(lnd_cli addholdinvoice $hold_hash --amt=100000 --cltv_expiry_delta=432 | jq -r ".payment_request")
 }
 
+
+poc_electrum=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+poc_root=$(cd "$poc_electrum/.." && pwd)
+poc_user_dir=/tmp/poc-user
+poc_user="./run_electrum --regtest -D $poc_user_dir"
+poc_user_wallet=$poc_user_dir/regtest/wallets/default_wallet
+poc_cli=$poc_root/cdk/target/debug/examples/bolt11-hold-mint
+poc_swap_amount=400000
+
+function poc_stack()
+{
+    "$poc_root/scripts/poc-stack.sh" "$@"
+}
+
+function poc_user_init()
+{
+    rm -rf $poc_user_dir
+    $poc_user create --offline > /dev/null
+    $poc_user setconfig --offline server 127.0.0.1:51001:t
+    address=$($poc_user getunusedaddress -o -w $poc_user_wallet)
+    echo "funding the fresh onchain-only user wallet: $address"
+    $bitcoin_cli sendtoaddress $address 0.05
+    new_blocks 1
+}
+
+function poc_user_balance_sat()
+{
+    $poc_user daemon -d > /dev/null
+    $poc_user load_wallet > /dev/null
+    $poc_user wait_for_sync > /dev/null
+    $poc_user getbalance | jq -r '(((.confirmed // "0") | tonumber) + ((.unconfirmed // "0") | tonumber)) * 100000000 | round'
+    $poc_user stop > /dev/null 2>&1 || true
+}
+
+function poc_swap()
+{
+    echo "running the bolt11_hold swap for $poc_swap_amount sat"
+    BOLT11_HOLD_CLI_DIR=$poc_user_dir/cli "$poc_electrum/env/bin/python" \
+        contrib/bolt11_hold_swap/bolt11_hold_swap.py swap \
+        --amount-sat $poc_swap_amount \
+        --swapper http://localhost:5455 \
+        --mint http://127.0.0.1:3338 \
+        --cli $poc_cli \
+        --electrum-path $poc_user_dir \
+        --wallet $poc_user_wallet \
+        --poll-interval 1 \
+        --hold-timeout 180 \
+        --claim-timeout 300 \
+        > $poc_user_dir/swap.json 2> $poc_user_dir/swap.log &
+    swap_pid=$!
+    declare -i elapsed_sec=0
+    while kill -0 $swap_pid 2> /dev/null; do
+        if [[ -n $($bitcoin_cli getrawmempool | jq -r '.[0] // empty') ]]; then
+            new_blocks 1
+        fi
+        if ((elapsed_sec > 300)); then
+            echo "the swap did not finish in $elapsed_sec s"
+            kill $swap_pid 2> /dev/null || true
+            break
+        fi
+        sleep 1
+        elapsed_sec=$((elapsed_sec + 1))
+    done
+    if ! wait $swap_pid; then
+        echo "the swap failed"
+        cat $poc_user_dir/swap.json || true
+        tail -n 20 $poc_user_dir/swap.log
+        return 1
+    fi
+    cat $poc_user_dir/swap.json
+}
+
+function poc_quote_status()
+{
+    BOLT11_HOLD_CLI_DIR=$poc_user_dir/cli $poc_cli status "$1"
+}
+
 if [[ ${2:-} == "lnd" ]]; then
     case $1 in
         init) lnd_init ;;
@@ -1010,6 +1087,87 @@ if [[ $1 == "just_in_time" ]]; then
         exit 1
     fi
 fi
+
+if [[ $1 == "poc_stack_up" ]]; then
+    poc_stack up
+fi
+
+
+if [[ $1 == "poc_stack_down" ]]; then
+    poc_stack down
+fi
+
+
+if [[ $1 == "bolt11_hold_swap" ]]; then
+    export PATH=$poc_electrum/env/bin:$PATH
+    poc_stack restart-mint
+    poc_user_init
+    balance_before=$(poc_user_balance_sat)
+    echo "user balance before the swap: $balance_before sat"
+    new_blocks 1
+    poc_swap
+    summary=$poc_user_dir/swap.json
+    jq -e '.status == "swapped"' $summary > /dev/null
+    jq -e --argjson amount $poc_swap_amount '.ecash_amount_sat == $amount' $summary > /dev/null
+    echo "swap status swapped, ecash amount $(jq -r '.ecash_amount_sat' $summary) sat"
+    quote=$(jq -r '.quote' $summary)
+    status=$(poc_quote_status $quote)
+    echo "mint quote $quote: $status"
+    echo "$status" | jq -e '.hold_state == "SETTLED"' > /dev/null
+    echo "$status" | jq -e --argjson amount $poc_swap_amount '.amount_paid == $amount' > /dev/null
+    funding_txid=$(jq -r '.funding_txid' $summary)
+    claim_txid=$(jq -r '.claim_txid' $summary)
+    new_blocks 1
+    $bitcoin_cli getrawtransaction $claim_txid 1 | jq -e --arg txid $funding_txid '.vin[0].txid == $txid' > /dev/null
+    echo "bob claimed the lockup: claim tx $claim_txid spends $funding_txid"
+    onchain_amount=$(jq -r '.onchain_amount_sat' $summary)
+    balance_after=$(poc_user_balance_sat)
+    spent=$((balance_before - balance_after))
+    fee=$((spent - onchain_amount))
+    echo "user balance after the swap: $balance_after sat, spent $spent sat (lockup $onchain_amount + fee $fee)"
+    if ((fee <= 0 || fee > 200000)); then
+        echo "the user did not spend lockup + fee: spent $spent, lockup $onchain_amount, fee $fee"
+        exit 1
+    fi
+fi
+
+
+if [[ $1 == "bolt11_hold_swap_deadline" ]]; then
+    export PATH=$poc_electrum/env/bin:$PATH
+    echo "restart the mint with settle_margin_blocks 380 so settle_deadline <= locktime + 22"
+    poc_stack restart-mint 380
+    poc_user_init
+    balance_before=$(poc_user_balance_sat)
+    echo "user balance before the swap: $balance_before sat"
+    new_blocks 1
+    if poc_swap; then
+        echo "the swap succeeded although the deadline check should have aborted it"
+        exit 1
+    fi
+    summary=$poc_user_dir/swap.json
+    jq -e '.status == "failed"' $summary > /dev/null
+    jq -e '.error | test("settle_deadline")' $summary > /dev/null
+    jq -e 'has("funding_txid") | not' $summary > /dev/null
+    echo "the swap aborted on the deadline check: $(jq -r '.error' $summary)"
+    payment_hash=$(jq -r '.payment_hash' $summary)
+    if [[ -e $poc_user_dir/regtest/wallets/bolt11_hold_swaps/$payment_hash.json ]]; then
+        echo "the funding tx was prepared, the recovery file exists"
+        exit 1
+    fi
+    mempool_count=$($bitcoin_cli getrawmempool | jq 'length')
+    if ((mempool_count != 0)); then
+        echo "no funding tx may be broadcast, but the mempool holds $mempool_count txs"
+        $bitcoin_cli getrawmempool
+        exit 1
+    fi
+    balance_after=$(poc_user_balance_sat)
+    if [[ $balance_before != $balance_after ]]; then
+        echo "no funding tx may be broadcast, but the balance changed: $balance_before -> $balance_after"
+        exit 1
+    fi
+    echo "no funding tx was broadcast: empty mempool, no recovery file, balance unchanged at $balance_after sat"
+fi
+
 
 if [[ $1 == "unixsockets" ]]; then
     # This looks different because it has to run the entire daemon

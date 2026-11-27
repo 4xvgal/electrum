@@ -350,7 +350,7 @@ class MockSwapTests(unittest.TestCase):
     def test_mock_swap_end_to_end(self):
         harness = MockSwap()
         summary = harness.run()
-        self.assertEqual(["createnormalswap", "getpairs", "addswapinvoice"], harness.server.calls)
+        self.assertEqual(["getpairs", "createnormalswap", "addswapinvoice"], harness.server.calls)
         self.assertEqual(["quote", "status", "settle", "mint"], harness.cli.calls)
         self.assertEqual(ONCHAIN_AMOUNT_SAT, harness.chain.funding_request["amount_sat"])
         self.assertEqual([FUNDING_TXID], [tx.txid() for tx in harness.chain.broadcast_txs])

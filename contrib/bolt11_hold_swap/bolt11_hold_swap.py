@@ -377,6 +377,9 @@ def run_swap(
         refund_privkey = crandom.get_rand_bytes(32)
         refund_pubkey = ECPrivkey(refund_privkey).get_public_key_bytes(compressed=True)
 
+        log("requesting the swapserver fee estimate")
+        expected_amount = expected_onchain_amount(amount_sat=amount_sat, pairs=server.send("getpairs", None))
+
         log("requesting the payment hash and the lockup details from the swapserver")
         response = server.send(
             "createnormalswap",
@@ -407,7 +410,6 @@ def run_swap(
         except Exception as e:
             raise SwapAbort(f"swap redeem script check failed: {e}") from e
 
-        expected_amount = expected_onchain_amount(amount_sat=amount_sat, pairs=server.send("getpairs", None))
         if not expected_amount - 1 <= onchain_amount_sat <= expected_amount:
             raise SwapAbort(
                 f"swapserver expects {onchain_amount_sat} sat onchain, not the {expected_amount} sat fee estimate")
@@ -547,6 +549,7 @@ def run_refund(*, recovery, chain, cli, log, interval):
 
 
 def add_common_arguments(parser):
+    parser.add_argument("--electrum-path", help="electrum datadir (default: the electrum default)")
     parser.add_argument("--wallet", help="onchain wallet path (default: the datadir default wallet)")
     parser.add_argument("--password", default=None, help="wallet password")
     parser.add_argument("--swapper", default=DEFAULT_SWAPSERVER, help="swapserver base URL")
@@ -594,7 +597,10 @@ def start_daemon(args, log):
         chain_name = "testnet"
     else:
         chain_name = "regtest"
-    config = SimpleConfig({chain_name: True})
+    options = {chain_name: True}
+    if args.electrum_path:
+        options["electrum_path"] = args.electrum_path
+    config = SimpleConfig(options)
     config.get_selected_chain().set_as_network()
     daemon = Daemon(config, listen_jsonrpc=False)
     wallet_path = args.wallet or config.get_fallback_wallet_path()
