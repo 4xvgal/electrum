@@ -18,91 +18,153 @@ from electrum.util import create_and_start_event_loop
 from bolt11_hold_swap import (
     DEFAULT_CLI,
     DEFAULT_CLTV,
-    DEFAULT_MINT,
     CashuCli,
     SwapAbort,
     add_common_arguments,
-    load_recovery,
+    load_watch_file,
     make_swap,
-    settle_mint_quote,
     start_daemon,
+    try_settle,
+    watch_files,
 )
 
 
-def recovery_files(path):
-    path = Path(path)
-    if not path.is_dir():
-        return [path]
-    files = sorted(path.glob("*.json"))
-    if not files:
-        raise SwapAbort(f"no recovery files in {path}")
-    return files
+class Watch:
 
+    def __init__(self, *, watch, chain, cli, log):
+        self.chain = chain
+        self.cli = cli
+        self.log = log
+        self.payment_hash = bytes.fromhex(watch["payment_hash"])
+        self.quote = watch["quote"]
+        self.settle_deadline = watch.get("settle_deadline")
+        self.funding_txid = watch["funding_txid"]
+        self.funding_vout = watch["funding_vout"]
+        self.swap = make_swap(
+            payment_hash=self.payment_hash,
+            redeem_script=bytes.fromhex(watch["redeem_script"]),
+            locktime=watch["locktime"],
+            lockup_address=watch["lockup_address"],
+        )
+        self.summary = {
+            "payment_hash": self.payment_hash.hex(),
+            "quote": self.quote,
+            "lockup_address": watch["lockup_address"],
+            "locktime": self.swap.locktime,
+            "settle_deadline": self.settle_deadline,
+        }
+        self.claim_txid = None
+        self.preimage = None
 
-def watch_recovery(*, recovery, chain, cli, log, interval):
-    payment_hash = bytes.fromhex(recovery["payment_hash"])
-    swap = make_swap(
-        payment_hash=payment_hash,
-        refund_privkey=bytes.fromhex(recovery["refund_privkey"]),
-        redeem_script=bytes.fromhex(recovery["redeem_script"]),
-        locktime=recovery["locktime"],
-        lockup_address=recovery["lockup_address"],
-    )
-    quote = recovery["quote"]
-    settle_deadline = recovery.get("settle_deadline")
-    summary = {
-        "payment_hash": payment_hash.hex(),
-        "quote": quote,
-        "lockup_address": recovery["lockup_address"],
-        "locktime": swap.locktime,
-        "settle_deadline": settle_deadline,
-    }
+    def claimed(self):
+        claimed = dict(self.summary)
+        if self.preimage is not None:
+            claimed["claim_txid"] = self.claim_txid
+            claimed["preimage"] = self.preimage.hex()
+        return claimed
 
-    def abort(message):
-        raise SwapAbort(message, details=summary)
+    def expired(self):
+        if self.preimage is not None or self.settle_deadline is None:
+            return False
+        try:
+            return self.chain.height() > self.settle_deadline
+        except Exception:
+            return False
 
-    while True:
-        spenders = chain.spending_txs(
-            swap=swap, funding_txid=recovery["funding_txid"], funding_vout=recovery["funding_vout"])
-        for tx in spenders:
-            preimage = SwapManager.extract_preimage(swap, tx)
-            if preimage is None:
-                continue
-            log(f"claim tx {tx.txid()} reveals preimage {preimage.hex()}, settling mint quote {quote}")
-            settled = {**summary, "claim_txid": tx.txid(), "preimage": preimage.hex()}
-            try:
-                settle_mint_quote(
-                    cli=cli, quote_id=quote, preimage=preimage, log=log,
-                    chain=chain, settle_deadline=settle_deadline, interval=interval)
-            except SwapAbort as e:
-                raise SwapAbort(str(e), details=settled) from e
-            return {**settled, "status": "settled"}
-        height = chain.height()
-        if settle_deadline is not None and height > settle_deadline:
-            abort(
-                f"settle_deadline {settle_deadline} passed at height {height} "
-                f"before the lockup claim revealed the preimage")
-        if spenders and height >= swap.locktime:
-            abort(
+    def settle(self):
+        try:
+            settled = try_settle(
+                cli=self.cli, quote_id=self.quote, preimage=self.preimage, log=self.log,
+                chain=self.chain, settle_deadline=self.settle_deadline)
+        except SwapAbort as e:
+            raise SwapAbort(str(e), details=self.claimed()) from e
+        if settled is None:
+            return None
+        return {**self.claimed(), "status": "settled"}
+
+    def poll(self):
+        if self.preimage is None:
+            spenders = self.chain.spending_txs(
+                swap=self.swap, funding_txid=self.funding_txid, funding_vout=self.funding_vout)
+            for tx in spenders:
+                preimage = SwapManager.extract_preimage(self.swap, tx)
+                if preimage is None:
+                    continue
+                self.preimage = preimage
+                self.claim_txid = tx.txid()
+                self.log(
+                    f"claim tx {self.claim_txid} reveals preimage {preimage.hex()}, "
+                    f"settling mint quote {self.quote}")
+                break
+        if self.preimage is not None:
+            return self.settle()
+        height = self.chain.height()
+        if self.settle_deadline is not None and height > self.settle_deadline:
+            raise SwapAbort(
+                f"settle_deadline {self.settle_deadline} passed at height {height} "
+                f"before the lockup claim revealed the preimage", details=self.claimed())
+        if spenders and height >= self.swap.locktime:
+            raise SwapAbort(
                 f"the lockup was spent at height {height} without revealing the preimage, "
-                f"so mint quote {quote} can no longer be settled")
-        log(
-            f"watching the lockup of mint quote {quote}, height {height}, "
-            f"settle_deadline {settle_deadline}")
-        time.sleep(interval)
+                f"so mint quote {self.quote} can no longer be settled", details=self.claimed())
+        self.log(
+            f"watching the lockup of mint quote {self.quote}, height {height}, "
+            f"settle_deadline {self.settle_deadline}")
+        return None
+
+
+def load_watch(path, *, chain, cli_factory, log):
+    watch = load_watch_file(path)
+    return Watch(watch=watch, chain=chain, cli=cli_factory(watch), log=log)
+
+
+def poll_all(*, sources, chain, cli_factory, log, interval):
+    pending = {}
+    finished = set()
+    results = []
+    while True:
+        known = watch_files(sources)
+        new = [path for path in known if path not in finished and path not in pending]
+        if not new and not pending:
+            if not results:
+                raise SwapAbort(f"no watch files in {sources}")
+            return results
+        for path in new:
+            try:
+                pending[path] = load_watch(path, chain=chain, cli_factory=cli_factory, log=log)
+            except Exception as e:
+                finished.add(path)
+                results.append({"file": str(path), "status": "failed", "error": str(e)})
+                log(f"not watching {path}: {e}")
+        for path, watch in list(pending.items()):
+            try:
+                result = watch.poll()
+            except SwapAbort as e:
+                result = {**e.details, "status": "failed", "error": str(e)}
+            except Exception as e:
+                if not watch.expired():
+                    log(f"polling {path} failed ({e!r}), retrying")
+                    continue
+                result = {**watch.claimed(), "status": "failed", "error": str(e)}
+            if result is None:
+                continue
+            del pending[path]
+            finished.add(path)
+            results.append({**result, "file": str(path)})
+        if pending:
+            time.sleep(interval)
 
 
 def parse_args(argv):
     parser = argparse.ArgumentParser(
         description=(
-            "Settle bolt11_hold mint quotes from swap recovery files without the onchain wallet keys. "
+            "Settle bolt11_hold mint quotes from key-less swap watch files. "
             "The watcher extracts the preimage from the swapserver claim tx and settles with the cashu cli."
         ),
     )
     source = parser.add_mutually_exclusive_group(required=True)
-    source.add_argument("--recovery", help="recovery json file written by the swap command")
-    source.add_argument("--recovery-dir", help="directory of recovery json files")
-    parser.add_argument("--mint", default=DEFAULT_MINT, help="mint base URL")
+    source.add_argument("--watch", help="watch json file written by the swap command or export-watch")
+    source.add_argument("--watch-dir", help="directory of watch json files, rescanned every pass")
     parser.add_argument("--cli", default=DEFAULT_CLI, help="path to the cashu bolt11_hold cli")
     add_common_arguments(parser)
     return parser.parse_args(argv)
@@ -115,23 +177,21 @@ def main(argv=None):
         print(message, file=sys.stderr, flush=True)
 
     daemon = None
-    failed = False
-    watches = []
     loop, stopping_fut, loop_thread = create_and_start_event_loop()
     try:
+        if args.watch_dir and not Path(args.watch_dir).is_dir():
+            raise SwapAbort(f"{args.watch_dir} is not a watch directory")
         daemon, _, chain = start_daemon(args, log, need_wallet=False)
-        cli = CashuCli(path=args.cli, mint_url=args.mint, cltv=DEFAULT_CLTV)
-        for path in recovery_files(args.recovery or args.recovery_dir):
-            try:
-                watches.append(watch_recovery(
-                    recovery=load_recovery(path), chain=chain, cli=cli, log=log,
-                    interval=args.poll_interval))
-            except SwapAbort as e:
-                failed = True
-                watches.append({**e.details, "status": "failed", "error": str(e)})
-                log(f"watching {path} failed: {e}")
+        watches = poll_all(
+            sources=args.watch or args.watch_dir,
+            chain=chain,
+            cli_factory=lambda watch: CashuCli(
+                path=args.cli, mint_url=watch["mint_url"], cltv=DEFAULT_CLTV),
+            log=log,
+            interval=args.poll_interval,
+        )
         print(json.dumps({"watches": watches}))
-        return 1 if failed else 0
+        return 0 if all(watch["status"] == "settled" for watch in watches) else 1
     except Exception as e:
         print(json.dumps({"status": "failed", "error": str(e)}))
         print(f"watcher failed: {e}", file=sys.stderr)

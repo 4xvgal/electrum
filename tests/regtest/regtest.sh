@@ -415,11 +415,10 @@ function poc_swap()
 
 function poc_watcher()
 {
-    echo "starting the watcher on the recovery directory"
+    echo "starting the watcher on the watch directory"
     BOLT11_HOLD_CLI_DIR=$poc_user_dir/cli "$poc_electrum/env/bin/python" \
         contrib/bolt11_hold_swap/bolt11_hold_watcher.py \
-        --recovery-dir $poc_user_dir/regtest/wallets/bolt11_hold_swaps \
-        --mint http://127.0.0.1:3338 \
+        --watch-dir $poc_user_dir/regtest/wallets/bolt11_hold_swaps \
         --cli $poc_cli \
         --electrum-path $poc_user_dir \
         --poll-interval 1 \
@@ -433,6 +432,28 @@ function poc_watcher()
         return 1
     fi
     cat $poc_user_dir/watch.json
+}
+
+function poc_lockup_spender()
+{
+    local funding_txid=$1 vout=$2 timeout=${3:-60}
+    declare -i elapsed_sec=0
+    local spender
+    while true; do
+        spender=$($bitcoin_cli gettxspendingprevout \
+            "[{\"txid\":\"$funding_txid\",\"vout\":$vout}]" | jq -r '.[0].spendingtxid // empty')
+        if [[ -n $spender ]]; then
+            echo $spender
+            return 0
+        fi
+        if ((elapsed_sec > timeout)); then
+            echo "the lockup outpoint $funding_txid:$vout was not spent in $elapsed_sec s" >&2
+            exit 1
+        fi
+        new_blocks 1 >&2
+        sleep 1
+        elapsed_sec=$((elapsed_sec + 1))
+    done
 }
 
 function poc_quote_status()
@@ -1240,6 +1261,22 @@ if [[ $1 == "bolt11_hold_swap_offline" ]]; then
         echo "the swap exited after the broadcast without a recovery file"
         exit 1
     fi
+    watch=$poc_user_dir/regtest/wallets/bolt11_hold_swaps/$payment_hash.watch.json
+    if [[ ! -e $watch ]]; then
+        echo "the swap exited after the broadcast without a watch file"
+        exit 1
+    fi
+    jq -e 'has("refund_privkey") | not' $watch > /dev/null
+    jq -e 'has("mint_url") and has("lockup_address") and has("redeem_script")' $watch > /dev/null
+    jq -e 'has("funding_txid") and has("funding_vout") and has("locktime")' $watch > /dev/null
+    jq -e 'has("settle_deadline") and has("quote") and has("payment_hash")' $watch > /dev/null
+    echo "the watch file $watch holds no private key"
+    exported=$poc_user_dir/watch-exported.json
+    BOLT11_HOLD_CLI_DIR=$poc_user_dir/cli "$poc_electrum/env/bin/python" \
+        contrib/bolt11_hold_swap/bolt11_hold_swap.py export-watch \
+        --recovery $recovery --out $exported > /dev/null
+    jq -e --slurp '.[0] == .[1]' $watch $exported > /dev/null
+    echo "export-watch derives the same watch file from the recovery file"
     echo "the user went offline after the funding broadcast, holding quote $quote"
     poc_wait_for_quote_state $quote HELD 30
     poc_watcher
@@ -1249,6 +1286,13 @@ if [[ $1 == "bolt11_hold_swap_offline" ]]; then
     preimage=$(jq -r '.watches[0].preimage' $watches)
     claim_txid=$(jq -r '.watches[0].claim_txid' $watches)
     echo "the watcher extracted $preimage from claim tx $claim_txid and settled mint quote $quote"
+    funding_txid=$(jq -r '.funding_txid' $summary)
+    funding_vout=$(jq -r '.funding_vout' $watch)
+    new_blocks 1
+    $bitcoin_cli getrawtransaction $claim_txid 1 \
+        | jq -e --arg txid $funding_txid --argjson vout $funding_vout \
+            '.vin[0].txid == $txid and .vin[0].vout == $vout' > /dev/null
+    echo "the claim tx $claim_txid spends the funding outpoint $funding_txid:$funding_vout"
     poc_wait_for_quote_state $quote SETTLED 60
     status=$(poc_quote_status $quote)
     echo "$status"
@@ -1273,6 +1317,8 @@ if [[ $1 == "bolt11_hold_swap_held_deadline" ]]; then
     echo "restart the mint with settle_margin_blocks 300 so settle_deadline is about 130 blocks ahead"
     poc_stack restart-mint 300
     poc_user_init
+    balance_before=$(poc_user_balance_sat)
+    echo "user balance before the swap: $balance_before sat"
     new_blocks 1
     poc_swap --exit-after-broadcast
     summary=$poc_user_dir/swap.json
@@ -1311,7 +1357,34 @@ if [[ $1 == "bolt11_hold_swap_held_deadline" ]]; then
         exit 1
     fi
     echo "minting the cancelled quote failed: $(cat $poc_user_dir/mint-cancelled.err)"
-    echo "user balance after the swap: $(poc_user_balance_sat) sat (no ecash was minted)"
+    funding_txid=$(jq -r '.funding_txid' $summary)
+    watch=$poc_user_dir/regtest/wallets/bolt11_hold_swaps/$payment_hash.watch.json
+    funding_vout=$(jq -r '.funding_vout' $watch)
+    claim_txid=$(poc_lockup_spender $funding_txid $funding_vout 60)
+    new_blocks 1
+    claim=$($bitcoin_cli getrawtransaction $claim_txid 1)
+    jq -e --arg txid $funding_txid --argjson vout $funding_vout \
+        '.vin[0].txid == $txid and .vin[0].vout == $vout' <<< "$claim" > /dev/null
+    preimage=$(jq -r '.vin[0].txinwitness[1]' <<< "$claim")
+    preimage_hash=$(python3 -c \
+        'import hashlib, sys; print(hashlib.sha256(bytes.fromhex(sys.argv[1])).hexdigest())' $preimage)
+    if [[ $preimage_hash != $payment_hash ]]; then
+        echo "bob's claim tx $claim_txid reveals $preimage, which is not the payment hash $payment_hash"
+        exit 1
+    fi
+    echo "bob claimed the lockup: claim tx $claim_txid spends $funding_txid:$funding_vout" \
+        "and reveals preimage $preimage"
+    onchain_amount=$(jq -r '.onchain_amount_sat' $summary)
+    balance_after=$(poc_user_balance_sat)
+    lost=$((balance_before - balance_after))
+    fee=$((lost - onchain_amount))
+    echo "user balance after the deadline: $balance_after sat, lost $lost sat" \
+        "(lockup $onchain_amount + fee $fee, no ecash was minted)"
+    if ((fee < 0 || fee > 200000)); then
+        echo "the user did not lose the lockup plus the funding fee: lost $lost," \
+            "lockup $onchain_amount, fee $fee"
+        exit 1
+    fi
 fi
 
 

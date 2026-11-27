@@ -1,8 +1,10 @@
+import io
 import json
 import struct
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -110,6 +112,25 @@ def dust_tx():
     return FakeTx(DUST_TXID, [
         FakeInput([], FakePrevout(OTHER_TXID, 1)),
     ])
+
+
+def recovery_document(**overrides):
+    recovery = {
+        "payment_hash": PAYMENT_HASH.hex(),
+        "refund_privkey": REFUND_PRIVKEY.hex(),
+        "redeem_script": REDEEM_SCRIPT.hex(),
+        "lockup_address": LOCKUP_ADDRESS,
+        "locktime": LOCKTIME,
+        "settle_deadline": SETTLE_DEADLINE,
+        "funding_txid": FUNDING_TXID,
+        "funding_vout": 0,
+        "onchain_amount_sat": ONCHAIN_AMOUNT_SAT,
+        "lightning_amount_sat": AMOUNT_SAT,
+        "quote": "quote-1",
+        "mint_url": "http://127.0.0.1:3338",
+    }
+    recovery.update(overrides)
+    return recovery
 
 
 class SwapConditionTests(unittest.TestCase):
@@ -248,6 +269,7 @@ class MockCli:
         self.settle_deadline = settle_deadline
         self.settle_failures = settle_failures
         self.on_settle_failure = on_settle_failure
+        self.mint_url = "http://127.0.0.1:3338"
         self.calls = []
 
     def quote(self, payment_hash, amount_sat):
@@ -277,11 +299,14 @@ class MockCli:
 
 class MockChain:
 
-    def __init__(self, *, txs=None, height=HEIGHT, tip_is_stale=False, height_after_first_poll=None):
+    def __init__(self, *, txs=None, height=HEIGHT, tip_is_stale=False, height_after_first_poll=None,
+                 fail_funding=None):
         self.txs = dict(txs or {})
         self.current_height = height
         self.stale = tip_is_stale
         self.height_after_first_poll = height_after_first_poll
+        self.fail_funding = dict(fail_funding or {})
+        self.on_spending_txs = None
         self.broadcast_txs = []
         self.funding_request = None
 
@@ -295,6 +320,10 @@ class MockChain:
         return self.stale
 
     def spending_txs(self, *, swap, funding_txid, funding_vout):
+        if self.on_spending_txs is not None:
+            self.on_spending_txs()
+        if funding_txid in self.fail_funding:
+            raise self.fail_funding.pop(funding_txid)
         spenders = [
             tx for txid, tx in self.txs.items()
             if txid != funding_txid and any(
@@ -336,6 +365,7 @@ class MockSwap:
             chain=self.chain,
             log=lambda message: None,
             recovery_dir=self.recovery_dir,
+            mint_url=self.cli.mint_url,
             hold_timeout=0,
             claim_timeout=self.claim_timeout,
             poll_interval=0,
@@ -347,6 +377,12 @@ class MockSwap:
 
     def recovery(self):
         return json.loads(self.recovery_file().read_text())
+
+    def watch_file(self):
+        return self.recovery_dir / f"{PAYMENT_HASH.hex()}{swap_script.WATCH_SUFFIX}"
+
+    def watch(self):
+        return json.loads(self.watch_file().read_text())
 
 
 class MockSwapTests(unittest.TestCase):
@@ -390,6 +426,26 @@ class MockSwapTests(unittest.TestCase):
         self.assertEqual(SETTLE_DEADLINE, recovery["settle_deadline"])
         self.assertEqual("quote-1", recovery["quote"])
         self.assertEqual(0o600, harness.recovery_file().stat().st_mode & 0o777)
+
+    def test_writes_a_key_less_watch_file_before_the_funding_broadcast(self):
+        harness = MockSwap()
+        existed = []
+        broadcast = harness.chain.broadcast
+        harness.chain.broadcast = lambda tx: (existed.append(harness.watch_file().exists()), broadcast(tx))
+        summary = harness.run()
+        self.assertEqual([True], existed)
+        self.assertEqual(str(harness.watch_file()), summary["watch_file"])
+        watch = harness.watch()
+        self.assertEqual(sorted([*swap_script.WATCH_FIELDS, "settle_deadline"]), sorted(watch))
+        self.assertEqual(PAYMENT_HASH.hex(), watch["payment_hash"])
+        self.assertEqual("quote-1", watch["quote"])
+        self.assertEqual(harness.cli.mint_url, watch["mint_url"])
+        self.assertEqual(harness.recovery()["lockup_address"], watch["lockup_address"])
+        self.assertEqual(harness.recovery()["redeem_script"], watch["redeem_script"])
+        self.assertEqual(FUNDING_TXID, watch["funding_txid"])
+        self.assertEqual(0, watch["funding_vout"])
+        self.assertEqual(LOCKTIME, watch["locktime"])
+        self.assertEqual(SETTLE_DEADLINE, watch["settle_deadline"])
 
     def test_aborts_without_broadcasting_when_deadline_is_too_close(self):
         harness = MockSwap(settle_deadline=610)
@@ -449,20 +505,8 @@ class MockSwapTests(unittest.TestCase):
 
 class RefundTests(unittest.TestCase):
 
-    def recovery(self):
-        return {
-            "payment_hash": PAYMENT_HASH.hex(),
-            "refund_privkey": REFUND_PRIVKEY.hex(),
-            "redeem_script": REDEEM_SCRIPT.hex(),
-            "lockup_address": LOCKUP_ADDRESS,
-            "locktime": LOCKTIME,
-            "settle_deadline": SETTLE_DEADLINE,
-            "funding_txid": FUNDING_TXID,
-            "funding_vout": 0,
-            "onchain_amount_sat": ONCHAIN_AMOUNT_SAT,
-            "lightning_amount_sat": AMOUNT_SAT,
-            "quote": "quote-1",
-        }
+    def recovery(self, **overrides):
+        return recovery_document(**overrides)
 
     def run_refund(self, chain, cli=None):
         return swap_script.run_refund(
@@ -513,34 +557,138 @@ class RefundTests(unittest.TestCase):
         self.assertEqual([], chain.broadcast_txs)
 
 
+class WatchDocumentTests(unittest.TestCase):
+
+    def write(self, document):
+        path = Path(tempfile.mkdtemp()) / f"{PAYMENT_HASH.hex()}.json"
+        path.write_text(document if isinstance(document, str) else json.dumps(document))
+        return path
+
+    def test_derives_the_watch_document_from_a_recovery_document(self):
+        watch = swap_script.watch_file(recovery_document())
+        self.assertEqual(sorted([*swap_script.WATCH_FIELDS, "settle_deadline"]), sorted(watch))
+        self.assertEqual(SETTLE_DEADLINE, watch["settle_deadline"])
+        self.assertNotIn("refund_privkey", watch)
+
+    def test_accepts_a_watch_document_without_private_keys(self):
+        path = self.write(swap_script.watch_file(recovery_document()))
+        self.assertEqual(PAYMENT_HASH.hex(), swap_script.load_watch_file(path)["payment_hash"])
+
+    def test_rejects_a_recovery_document_with_a_refund_privkey(self):
+        path = self.write(recovery_document())
+        with self.assertRaises(swap_script.SwapAbort) as context:
+            swap_script.load_watch_file(path)
+        self.assertIn("refund_privkey", str(context.exception))
+
+    def test_rejects_a_watch_document_with_missing_fields(self):
+        watch = swap_script.watch_file(recovery_document())
+        del watch["lockup_address"]
+        with self.assertRaises(swap_script.SwapAbort) as context:
+            swap_script.load_watch_file(self.write(watch))
+        self.assertIn("lockup_address", str(context.exception))
+
+    def test_rejects_a_malformed_watch_document(self):
+        with self.assertRaises(ValueError):
+            swap_script.load_watch_file(self.write("{not json"))
+
+    def test_rejects_a_watch_document_with_fields_outside_the_whitelist(self):
+        watch = swap_script.watch_file(recovery_document())
+        watch["nut20_privkey"] = "00"
+        with self.assertRaises(swap_script.SwapAbort) as context:
+            swap_script.load_watch_file(self.write(watch))
+        self.assertIn("nut20_privkey", str(context.exception))
+
+    def test_rejects_a_document_that_is_not_an_object(self):
+        with self.assertRaises(swap_script.SwapAbort):
+            swap_script.load_watch_file(self.write("[1, 2, 3]"))
+
+    def test_writes_atomically(self):
+        directory = Path(tempfile.mkdtemp())
+        path = directory / f"{PAYMENT_HASH.hex()}{swap_script.WATCH_SUFFIX}"
+        swap_script.save_watch_file(path, swap_script.watch_file(recovery_document()))
+        swap_script.save_watch_file(path, swap_script.watch_file(recovery_document()))
+        self.assertEqual([path], sorted(directory.iterdir()))
+        self.assertEqual(swap_script.watch_file(recovery_document()), json.loads(path.read_text()))
+
+    def test_removes_the_temp_file_when_the_write_fails(self):
+        directory = Path(tempfile.mkdtemp())
+        path = directory / f"{PAYMENT_HASH.hex()}{swap_script.WATCH_SUFFIX}"
+        with self.assertRaises(TypeError):
+            swap_script.save_watch_file(path, {"unserializable": object()})
+        self.assertEqual([], list(directory.iterdir()))
+
+    def test_finds_only_watch_files_in_a_directory(self):
+        directory = Path(tempfile.mkdtemp())
+        for name in (f"b{swap_script.WATCH_SUFFIX}", f"a{swap_script.WATCH_SUFFIX}", "b.json"):
+            (directory / name).write_text("{}")
+        self.assertEqual(
+            [directory / f"a{swap_script.WATCH_SUFFIX}", directory / f"b{swap_script.WATCH_SUFFIX}"],
+            swap_script.watch_files(directory))
+        single = directory / f"a{swap_script.WATCH_SUFFIX}"
+        self.assertEqual([single], swap_script.watch_files(single))
+
+
+class ExportWatchTests(unittest.TestCase):
+
+    def setUp(self):
+        self.directory = Path(tempfile.mkdtemp())
+        self.recovery_file = self.directory / f"{PAYMENT_HASH.hex()}.json"
+        self.recovery_file.write_text(json.dumps(recovery_document()))
+
+    def export_watch(self, *args):
+        with redirect_stdout(io.StringIO()):
+            return swap_script.main(["export-watch", "--recovery", str(self.recovery_file), *args])
+
+    def test_derives_the_watch_file_next_to_the_recovery_file(self):
+        self.assertEqual(0, self.export_watch())
+        path = self.directory / f"{PAYMENT_HASH.hex()}{swap_script.WATCH_SUFFIX}"
+        self.assertEqual(swap_script.watch_file(recovery_document()), json.loads(path.read_text()))
+
+    def test_writes_the_watch_file_to_the_requested_path(self):
+        out = self.directory / "elsewhere" / "watch.json"
+        self.assertEqual(0, self.export_watch("--out", str(out)))
+        self.assertEqual(swap_script.watch_file(recovery_document()), json.loads(out.read_text()))
+
+    def test_overwrites_an_existing_watch_file(self):
+        path = self.directory / f"{PAYMENT_HASH.hex()}{swap_script.WATCH_SUFFIX}"
+        path.write_text("{}")
+        self.assertEqual(0, self.export_watch())
+        self.assertEqual(swap_script.watch_file(recovery_document()), json.loads(path.read_text()))
+
+    def test_refuses_to_overwrite_the_recovery_file(self):
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.assertEqual(
+                1, swap_script.main(
+                    ["export-watch", "--recovery", str(self.recovery_file),
+                     "--out", str(self.recovery_file)]))
+        self.assertEqual(recovery_document(), json.loads(self.recovery_file.read_text()))
+
+    def test_refuses_a_recovery_document_without_the_watch_fields(self):
+        document = recovery_document()
+        del document["mint_url"]
+        self.recovery_file.write_text(json.dumps(document))
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.assertEqual(1, swap_script.main(["export-watch", "--recovery", str(self.recovery_file)]))
+        self.assertFalse((self.directory / f"{PAYMENT_HASH.hex()}{swap_script.WATCH_SUFFIX}").exists())
+
+
 class WatcherTests(unittest.TestCase):
 
-    def recovery(self, **overrides):
-        recovery = {
-            "payment_hash": PAYMENT_HASH.hex(),
-            "refund_privkey": REFUND_PRIVKEY.hex(),
-            "redeem_script": REDEEM_SCRIPT.hex(),
-            "lockup_address": LOCKUP_ADDRESS,
-            "locktime": LOCKTIME,
-            "settle_deadline": SETTLE_DEADLINE,
-            "funding_txid": FUNDING_TXID,
-            "funding_vout": 0,
-            "onchain_amount_sat": ONCHAIN_AMOUNT_SAT,
-            "lightning_amount_sat": AMOUNT_SAT,
-            "quote": "quote-1",
-        }
-        recovery.update(overrides)
-        return recovery
+    def watch_document(self, **overrides):
+        return swap_script.watch_file(recovery_document(**overrides))
 
     def watch(self, chain, cli=None, **overrides):
-        return watcher.watch_recovery(
-            recovery=self.recovery(**overrides), chain=chain, cli=cli or MockCli(),
-            log=lambda message: None, interval=0)
+        return watcher.Watch(
+            watch=self.watch_document(**overrides),
+            chain=chain, cli=cli or MockCli(), log=lambda message: None)
+
+    def poll(self, chain, cli=None, **overrides):
+        return self.watch(chain, cli=cli, **overrides).poll()
 
     def test_settles_when_the_claim_reveals_the_preimage(self):
         chain = MockChain(txs={DUST_TXID: dust_tx(), CLAIM_TXID: claim_tx()})
         cli = MockCli()
-        summary = self.watch(chain, cli=cli)
+        summary = self.poll(chain, cli=cli)
         self.assertEqual("settled", summary["status"])
         self.assertEqual(CLAIM_TXID, summary["claim_txid"])
         self.assertEqual(PREIMAGE.hex(), summary["preimage"])
@@ -551,15 +699,16 @@ class WatcherTests(unittest.TestCase):
     def test_retries_the_settle_until_the_mint_accepts_it(self):
         chain = MockChain(txs={CLAIM_TXID: claim_tx()})
         cli = MockCli(settle_failures=1)
-        summary = self.watch(chain, cli=cli)
-        self.assertEqual("settled", summary["status"])
+        watch = self.watch(chain, cli=cli)
+        self.assertIsNone(watch.poll())
+        self.assertEqual("settled", watch.poll()["status"])
         self.assertEqual(2, cli.calls.count("settle"))
 
     def test_keeps_the_recovery_material_when_the_settle_gives_up(self):
         chain = MockChain(txs={CLAIM_TXID: claim_tx()})
         cli = MockCli(settle_failures=5)
         with self.assertRaises(swap_script.SwapAbort) as context:
-            self.watch(chain, cli=cli, settle_deadline=HEIGHT - 1)
+            self.poll(chain, cli=cli, settle_deadline=HEIGHT - 1)
         details = context.exception.details
         self.assertEqual("quote-1", details["quote"])
         self.assertEqual(CLAIM_TXID, details["claim_txid"])
@@ -570,9 +719,10 @@ class WatcherTests(unittest.TestCase):
         chain = MockChain(txs={DUST_TXID: dust_tx()}, height=SETTLE_DEADLINE + 1)
         cli = MockCli()
         with self.assertRaises(swap_script.SwapAbort) as context:
-            self.watch(chain, cli=cli)
+            self.poll(chain, cli=cli)
         self.assertIn("settle_deadline", str(context.exception))
         self.assertEqual("quote-1", context.exception.details["quote"])
+        self.assertNotIn("preimage", context.exception.details)
         self.assertEqual([], cli.calls)
 
     def test_stops_when_the_lockup_was_refunded_without_a_preimage(self):
@@ -582,22 +732,149 @@ class WatcherTests(unittest.TestCase):
         )
         cli = MockCli()
         with self.assertRaises(swap_script.SwapAbort) as context:
-            self.watch(chain, cli=cli)
+            self.poll(chain, cli=cli)
         self.assertIn("without revealing the preimage", str(context.exception))
         self.assertEqual([], cli.calls)
 
-    def test_reads_every_recovery_file_in_a_directory(self):
-        directory = Path(tempfile.mkdtemp())
-        for name in ("b", "a"):
-            (directory / f"{name}.json").write_text("{}")
-        self.assertEqual(
-            [directory / "a.json", directory / "b.json"], watcher.recovery_files(directory))
-        single = directory / "a.json"
-        self.assertEqual([single], watcher.recovery_files(single))
+    def test_settles_without_asking_for_spenders_once_the_preimage_is_cached(self):
+        chain = MockChain(txs={CLAIM_TXID: claim_tx()})
+        cli = MockCli(settle_failures=1)
+        watch = self.watch(chain, cli=cli)
+        self.assertIsNone(watch.poll())
 
-    def test_rejects_a_directory_without_recovery_files(self):
+        def no_spenders(**kwargs):
+            raise AssertionError("the chain must not be asked for spenders again")
+
+        chain.spending_txs = no_spenders
+        self.assertEqual("settled", watch.poll()["status"])
+        self.assertEqual(CLAIM_TXID, watch.claim_txid)
+
+    def test_needs_no_private_key(self):
+        watch = self.watch(MockChain(txs={CLAIM_TXID: claim_tx()}))
+        self.assertIsNone(watch.swap.privkey)
+        self.assertEqual("settled", watch.poll()["status"])
+
+
+class PollAllTests(unittest.TestCase):
+
+    def setUp(self):
+        self.directory = Path(tempfile.mkdtemp())
+
+    def write(self, name, **overrides):
+        path = self.directory / f"{name}{swap_script.WATCH_SUFFIX}"
+        path.write_text(json.dumps(swap_script.watch_file(recovery_document(**overrides))))
+        return path
+
+    def poll_all(self, chain, *, cli=None, mint_urls=None):
+        cli = cli or MockCli()
+
+        def factory(watch):
+            if mint_urls is not None:
+                mint_urls.append(watch["mint_url"])
+            return cli
+
+        return watcher.poll_all(
+            sources=self.directory, chain=chain, cli_factory=factory,
+            log=lambda message: None, interval=0)
+
+    def test_polls_every_watch_file_and_reports_each_result(self):
+        self.write("a")
+        self.write("b")
+        chain = MockChain(txs={CLAIM_TXID: claim_tx()})
+        cli = MockCli()
+        results = self.poll_all(chain, cli=cli)
+        self.assertEqual(["settled", "settled"], [result["status"] for result in results])
+        self.assertEqual(2, cli.calls.count("settle"))
+        self.assertEqual(2, len(results))
+        for result in results:
+            self.assertEqual(PREIMAGE.hex(), result["preimage"])
+            self.assertEqual(CLAIM_TXID, result["claim_txid"])
+
+    def test_keeps_a_failing_file_out_of_the_way_of_the_others(self):
+        self.write("a", funding_txid=OTHER_TXID, settle_deadline=HEIGHT - 1)
+        self.write("b")
+        chain = MockChain(txs={CLAIM_TXID: claim_tx()})
+        results = self.poll_all(chain)
+        self.assertEqual(["failed", "settled"], [result["status"] for result in results])
+        self.assertIn("settle_deadline", results[0]["error"])
+        self.assertEqual("quote-1", results[1]["quote"])
+
+    def test_isolates_a_malformed_file(self):
+        (self.directory / f"broken{swap_script.WATCH_SUFFIX}").write_text("{not json")
+        self.write("b")
+        chain = MockChain(txs={CLAIM_TXID: claim_tx()})
+        results = self.poll_all(chain)
+        self.assertEqual(["failed", "settled"], [result["status"] for result in results])
+        self.assertIn("broken", results[0]["file"])
+
+    def test_isolates_a_file_with_missing_fields(self):
+        path = self.directory / f"partial{swap_script.WATCH_SUFFIX}"
+        document = swap_script.watch_file(recovery_document())
+        del document["redeem_script"]
+        path.write_text(json.dumps(document))
+        self.write("b")
+        chain = MockChain(txs={CLAIM_TXID: claim_tx()})
+        results = self.poll_all(chain)
+        self.assertEqual(["failed", "settled"], [result["status"] for result in results])
+        self.assertIn("redeem_script", results[0]["error"])
+
+    def test_retries_a_transient_network_error(self):
+        self.write("a")
+        chain = MockChain(
+            txs={CLAIM_TXID: claim_tx()},
+            fail_funding={FUNDING_TXID: ConnectionError("network is down")})
+        results = self.poll_all(chain)
+        self.assertEqual(["settled"], [result["status"] for result in results])
+
+    def test_picks_up_a_watch_file_that_appears_during_the_run(self):
+        self.write("a")
+        write = self.write
+        created = []
+        chain = MockChain(txs={})
+
+        def publish():
+            if not created:
+                created.append(write("b"))
+                chain.txs[CLAIM_TXID] = claim_tx()
+
+        chain.on_spending_txs = publish
+        results = self.poll_all(chain)
+        self.assertEqual(["settled", "settled"], [result["status"] for result in results])
+        self.assertIn(str(created[0]), [result["file"] for result in results])
+
+    def test_isolates_a_file_with_a_wrong_typed_field(self):
+        path = self.directory / f"typed{swap_script.WATCH_SUFFIX}"
+        document = swap_script.watch_file(recovery_document())
+        document["payment_hash"] = 123
+        path.write_text(json.dumps(document))
+        self.write("b")
+        results = self.poll_all(MockChain(txs={CLAIM_TXID: claim_tx()}))
+        self.assertEqual(["failed", "settled"], [result["status"] for result in results])
+        self.assertIn("typed", results[0]["file"])
+
+    def test_fails_a_file_whose_poll_keeps_failing_after_the_deadline(self):
+        self.write("a")
+        chain = MockChain(txs={}, height=SETTLE_DEADLINE + 1)
+
+        def broken(**kwargs):
+            raise RuntimeError("the electrum server is unusable")
+
+        chain.spending_txs = broken
+        results = self.poll_all(chain)
+        self.assertEqual(["failed"], [result["status"] for result in results])
+        self.assertIn("unusable", results[0]["error"])
+
+    def test_uses_the_mint_url_of_each_watch_file(self):
+        self.write("a", mint_url="https://mint.example")
+        mint_urls = []
+        self.poll_all(MockChain(txs={CLAIM_TXID: claim_tx()}), mint_urls=mint_urls)
+        self.assertEqual(["https://mint.example"], mint_urls)
+
+    def test_rejects_a_directory_without_watch_files(self):
         with self.assertRaises(swap_script.SwapAbort):
-            watcher.recovery_files(Path(tempfile.mkdtemp()))
+            self.poll_all(MockChain(txs={}))
+        (self.directory / f"a{swap_script.WATCH_SUFFIX}").write_text("{not json")
+        self.assertEqual(1, len(self.poll_all(MockChain(txs={}))))
 
 
 class RefundTxTests(unittest.TestCase):

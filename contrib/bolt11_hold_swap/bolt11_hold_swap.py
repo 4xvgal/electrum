@@ -6,6 +6,7 @@ import math
 import os
 import subprocess
 import sys
+import tempfile
 import time
 from decimal import Decimal
 from pathlib import Path
@@ -38,6 +39,17 @@ DEFAULT_CLI = "bolt11-hold-mint"
 DEFAULT_CLTV = 432
 SETTLE_SAFETY_MARGIN_BLOCKS = 22
 RECOVERY_DIRNAME = "bolt11_hold_swaps"
+WATCH_SUFFIX = ".watch.json"
+WATCH_FIELDS = (
+    "payment_hash",
+    "quote",
+    "mint_url",
+    "lockup_address",
+    "redeem_script",
+    "funding_txid",
+    "funding_vout",
+    "locktime",
+)
 CLI_TIMEOUT_SECONDS = 120
 
 
@@ -105,7 +117,7 @@ def extract_preimage(swap, claim_tx):
     return preimage
 
 
-def make_swap(*, payment_hash, refund_privkey, redeem_script, locktime, lockup_address):
+def make_swap(*, payment_hash, redeem_script, locktime, lockup_address, refund_privkey=None):
     swap = SwapData(
         is_reverse=False,
         locktime=locktime,
@@ -127,6 +139,59 @@ def make_swap(*, payment_hash, refund_privkey, redeem_script, locktime, lockup_a
 
 def recovery_path(*, recovery_dir, payment_hash):
     return Path(recovery_dir) / f"{payment_hash}.json"
+
+
+def watch_path(*, recovery_dir, payment_hash):
+    return Path(recovery_dir) / f"{payment_hash}{WATCH_SUFFIX}"
+
+
+def watch_file(recovery):
+    missing = [field for field in WATCH_FIELDS if field not in recovery]
+    if missing:
+        raise SwapAbort(f"recovery file lacks the watch fields {missing}")
+    return {**{field: recovery[field] for field in WATCH_FIELDS},
+            "settle_deadline": recovery.get("settle_deadline")}
+
+
+def save_watch_file(path, watch):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        os.write(fd, json.dumps(watch, indent=2).encode())
+        os.fsync(fd)
+    except Exception:
+        os.unlink(tmp)
+        raise
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+    dir_fd = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def load_watch_file(path):
+    watch = load_recovery(path)
+    if not isinstance(watch, dict):
+        raise SwapAbort(f"{path} is not a watch document")
+    if "refund_privkey" in watch:
+        raise SwapAbort(f"{path} holds a refund_privkey, so it is a recovery file, not a watch file")
+    missing = [field for field in WATCH_FIELDS if field not in watch]
+    if missing:
+        raise SwapAbort(f"{path} is missing the watch fields {missing}")
+    unexpected = sorted(set(watch) - set(WATCH_FIELDS) - {"settle_deadline"})
+    if unexpected:
+        raise SwapAbort(f"{path} has fields outside the watch whitelist {unexpected}")
+    return watch
+
+
+def watch_files(path):
+    path = Path(path)
+    if not path.is_dir():
+        return [path]
+    return sorted(path.glob(f"*{WATCH_SUFFIX}"))
 
 
 def save_recovery(path, recovery):
@@ -313,20 +378,28 @@ def wait_for_held(*, cli, quote_id, log, timeout, interval):
         time.sleep(interval)
 
 
+def try_settle(*, cli, quote_id, preimage, log, chain, settle_deadline):
+    try:
+        status = cli.settle(quote_id, preimage)
+        if status.get("hold_state") == "SETTLED":
+            return status
+        error = f"mint quote {quote_id} is {status.get('hold_state')}, not SETTLED"
+    except SwapAbort as e:
+        error = str(e)
+    if settle_deadline is not None and chain.height() <= settle_deadline:
+        log(f"settling mint quote {quote_id} failed ({error}), retrying")
+        return None
+    raise SwapAbort(error)
+
+
 def settle_mint_quote(*, cli, quote_id, preimage, log, chain, settle_deadline, interval):
     while True:
-        try:
-            status = cli.settle(quote_id, preimage)
-            if status.get("hold_state") == "SETTLED":
-                return status
-            error = f"mint quote {quote_id} is {status.get('hold_state')}, not SETTLED"
-        except SwapAbort as e:
-            error = str(e)
-        if settle_deadline is not None and chain.height() <= settle_deadline:
-            log(f"settling mint quote {quote_id} failed ({error}), retrying")
-            time.sleep(interval)
-            continue
-        raise SwapAbort(error)
+        settled = try_settle(
+            cli=cli, quote_id=quote_id, preimage=preimage, log=log,
+            chain=chain, settle_deadline=settle_deadline)
+        if settled is not None:
+            return settled
+        time.sleep(interval)
 
 
 def wait_for_claim(*, chain, swap, funding_txid, funding_vout, log, timeout, interval, recovery_file):
@@ -368,6 +441,7 @@ def run_swap(
     chain,
     log,
     recovery_dir,
+    mint_url,
     hold_timeout=600,
     claim_timeout=3600,
     poll_interval=5,
@@ -458,10 +532,14 @@ def run_swap(
             "onchain_amount_sat": onchain_amount_sat,
             "lightning_amount_sat": amount_sat,
             "quote": quote_id,
+            "mint_url": mint_url,
         }
         recovery_file = recovery_path(recovery_dir=recovery_dir, payment_hash=payment_hash.hex())
         save_recovery(recovery_file, recovery)
+        watch_file_path = watch_path(recovery_dir=recovery_dir, payment_hash=payment_hash.hex())
+        save_watch_file(watch_file_path, watch_file(recovery))
         summary["recovery_file"] = str(recovery_file)
+        summary["watch_file"] = str(watch_file_path)
         summary["funding_txid"] = funding_txid
         swap.funding_txid = funding_txid
         chain.broadcast(funding_tx)
@@ -598,6 +676,10 @@ def parse_args(argv):
     refund.add_argument("--recovery", required=True, help="recovery json file written by the swap command")
     add_cashu_arguments(refund)
     add_common_arguments(refund)
+    export = commands.add_parser(
+        "export-watch", help="derive a key-less watch file from a recovery file")
+    export.add_argument("--recovery", required=True, help="recovery json file written by the swap command")
+    export.add_argument("--out", help=f"output path (default: the recovery file path with {WATCH_SUFFIX})")
     return parser.parse_args(argv)
 
 
@@ -635,11 +717,31 @@ def start_daemon(args, log, need_wallet=True):
     return daemon, wallet_path, chain
 
 
+def export_watch(args, log):
+    try:
+        recovery = load_recovery(args.recovery)
+        watch = watch_file(recovery)
+        path = Path(args.out) if args.out else Path(args.recovery).with_name(
+            f"{recovery['payment_hash']}{WATCH_SUFFIX}")
+        if path.resolve() == Path(args.recovery).resolve():
+            raise SwapAbort(f"refusing to overwrite the recovery file {args.recovery} with a watch file")
+        save_watch_file(path, watch)
+    except Exception as e:
+        print(json.dumps({"status": "failed", "error": str(e)}))
+        print(f"export-watch failed: {e}", file=sys.stderr)
+        return 1
+    print(json.dumps({"watch_file": str(path), **watch}))
+    return 0
+
+
 def main(argv=None):
     args = parse_args(argv)
 
     def log(message):
         print(message, file=sys.stderr, flush=True)
+
+    if args.command == "export-watch":
+        return export_watch(args, log)
 
     daemon = None
     loop, stopping_fut, loop_thread = create_and_start_event_loop()
@@ -658,6 +760,7 @@ def main(argv=None):
                 chain=chain,
                 log=log,
                 recovery_dir=Path(wallet_path).parent / RECOVERY_DIRNAME,
+                mint_url=cli.mint_url,
                 hold_timeout=args.hold_timeout,
                 claim_timeout=args.claim_timeout,
                 poll_interval=args.poll_interval,
