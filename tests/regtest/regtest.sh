@@ -368,6 +368,24 @@ function poc_user_balance_sat()
     $poc_user stop > /dev/null 2>&1 || true
 }
 
+function poc_mine_while_running()
+{
+    local pid=$1 timeout=${2:-300}
+    declare -i elapsed_sec=0
+    while kill -0 $pid 2> /dev/null; do
+        if [[ -n $($bitcoin_cli getrawmempool | jq -r '.[0] // empty') ]]; then
+            new_blocks 1
+        fi
+        if ((elapsed_sec > timeout)); then
+            echo "the watched process did not finish in $elapsed_sec s"
+            kill $pid 2> /dev/null || true
+            return 1
+        fi
+        sleep 1
+        elapsed_sec=$((elapsed_sec + 1))
+    done
+}
+
 function poc_swap()
 {
     echo "running the bolt11_hold swap for $poc_swap_amount sat"
@@ -382,21 +400,10 @@ function poc_swap()
         --poll-interval 1 \
         --hold-timeout 180 \
         --claim-timeout 300 \
+        "$@" \
         > $poc_user_dir/swap.json 2> $poc_user_dir/swap.log &
     swap_pid=$!
-    declare -i elapsed_sec=0
-    while kill -0 $swap_pid 2> /dev/null; do
-        if [[ -n $($bitcoin_cli getrawmempool | jq -r '.[0] // empty') ]]; then
-            new_blocks 1
-        fi
-        if ((elapsed_sec > 300)); then
-            echo "the swap did not finish in $elapsed_sec s"
-            kill $swap_pid 2> /dev/null || true
-            break
-        fi
-        sleep 1
-        elapsed_sec=$((elapsed_sec + 1))
-    done
+    poc_mine_while_running $swap_pid 300 || true
     if ! wait $swap_pid; then
         echo "the swap failed"
         cat $poc_user_dir/swap.json || true
@@ -406,9 +413,54 @@ function poc_swap()
     cat $poc_user_dir/swap.json
 }
 
+function poc_watcher()
+{
+    echo "starting the watcher on the recovery directory"
+    BOLT11_HOLD_CLI_DIR=$poc_user_dir/cli "$poc_electrum/env/bin/python" \
+        contrib/bolt11_hold_swap/bolt11_hold_watcher.py \
+        --recovery-dir $poc_user_dir/regtest/wallets/bolt11_hold_swaps \
+        --mint http://127.0.0.1:3338 \
+        --cli $poc_cli \
+        --electrum-path $poc_user_dir \
+        --poll-interval 1 \
+        > $poc_user_dir/watch.json 2> $poc_user_dir/watch.log &
+    watch_pid=$!
+    poc_mine_while_running $watch_pid 300 || true
+    if ! wait $watch_pid; then
+        echo "the watcher failed"
+        cat $poc_user_dir/watch.json || true
+        tail -n 20 $poc_user_dir/watch.log
+        return 1
+    fi
+    cat $poc_user_dir/watch.json
+}
+
 function poc_quote_status()
 {
     BOLT11_HOLD_CLI_DIR=$poc_user_dir/cli $poc_cli status "$1"
+}
+
+function poc_mint()
+{
+    BOLT11_HOLD_CLI_DIR=$poc_user_dir/cli $poc_cli mint "$1"
+}
+
+function poc_wait_for_quote_state()
+{
+    local quote=$1 expected=$2 timeout=${3:-90}
+    declare -i elapsed_sec=0
+    while true; do
+        state=$(poc_quote_status $quote | jq -r '.hold_state // empty')
+        if [[ $state == "$expected" ]]; then
+            return 0
+        fi
+        if ((elapsed_sec > timeout)); then
+            echo "mint quote $quote stayed $state, not $expected, for $elapsed_sec s"
+            return 1
+        fi
+        sleep 1
+        elapsed_sec=$((elapsed_sec + 1))
+    done
 }
 
 if [[ ${2:-} == "lnd" ]]; then
@@ -1166,6 +1218,100 @@ if [[ $1 == "bolt11_hold_swap_deadline" ]]; then
         exit 1
     fi
     echo "no funding tx was broadcast: empty mempool, no recovery file, balance unchanged at $balance_after sat"
+fi
+
+
+if [[ $1 == "bolt11_hold_swap_offline" ]]; then
+    export PATH=$poc_electrum/env/bin:$PATH
+    poc_stack restart-mint
+    poc_user_init
+    balance_before=$(poc_user_balance_sat)
+    echo "user balance before the swap: $balance_before sat"
+    new_blocks 1
+    poc_swap --exit-after-broadcast
+    summary=$poc_user_dir/swap.json
+    jq -e '.status == "funded"' $summary > /dev/null
+    jq -e 'has("funding_txid")' $summary > /dev/null
+    jq -e 'has("ecash_amount_sat") | not' $summary > /dev/null
+    quote=$(jq -r '.quote' $summary)
+    payment_hash=$(jq -r '.payment_hash' $summary)
+    recovery=$poc_user_dir/regtest/wallets/bolt11_hold_swaps/$payment_hash.json
+    if [[ ! -e $recovery ]]; then
+        echo "the swap exited after the broadcast without a recovery file"
+        exit 1
+    fi
+    echo "the user went offline after the funding broadcast, holding quote $quote"
+    poc_wait_for_quote_state $quote HELD 30
+    poc_watcher
+    watches=$poc_user_dir/watch.json
+    jq -e '.watches[0].status == "settled"' $watches > /dev/null
+    jq -e --arg q $quote '.watches[0].quote == $q' $watches > /dev/null
+    preimage=$(jq -r '.watches[0].preimage' $watches)
+    claim_txid=$(jq -r '.watches[0].claim_txid' $watches)
+    echo "the watcher extracted $preimage from claim tx $claim_txid and settled mint quote $quote"
+    poc_wait_for_quote_state $quote SETTLED 60
+    status=$(poc_quote_status $quote)
+    echo "$status"
+    echo "$status" | jq -e --argjson amount $poc_swap_amount '.amount_paid == $amount' > /dev/null
+    minted=$(poc_mint $quote)
+    jq -e --argjson amount $poc_swap_amount '.amount == $amount' <<< "$minted" > /dev/null
+    echo "the user minted $(jq -r '.amount' <<< "$minted") sat ecash later"
+    onchain_amount=$(jq -r '.onchain_amount_sat' $summary)
+    balance_after=$(poc_user_balance_sat)
+    spent=$((balance_before - balance_after))
+    fee=$((spent - onchain_amount))
+    echo "user balance after the swap: $balance_after sat, spent $spent sat (lockup $onchain_amount + fee $fee)"
+    if ((fee <= 0 || fee > 200000)); then
+        echo "the user did not spend lockup + fee: spent $spent, lockup $onchain_amount, fee $fee"
+        exit 1
+    fi
+fi
+
+
+if [[ $1 == "bolt11_hold_swap_held_deadline" ]]; then
+    export PATH=$poc_electrum/env/bin:$PATH
+    echo "restart the mint with settle_margin_blocks 300 so settle_deadline is about 130 blocks ahead"
+    poc_stack restart-mint 300
+    poc_user_init
+    new_blocks 1
+    poc_swap --exit-after-broadcast
+    summary=$poc_user_dir/swap.json
+    jq -e '.status == "funded"' $summary > /dev/null
+    quote=$(jq -r '.quote' $summary)
+    payment_hash=$(jq -r '.payment_hash' $summary)
+    deadline=$(jq -r '.settle_deadline' $summary)
+    locktime=$(jq -r '.locktime' $summary)
+    echo "quote $quote is funded, settle_deadline $deadline, onchain locktime $locktime, nobody settles it"
+    new_blocks 1
+    sleep 5
+    new_blocks 1
+    poc_wait_for_quote_state $quote HELD 30
+    height=$($bitcoin_cli getblockcount)
+    if ((deadline <= height)); then
+        echo "settle_deadline $deadline is not ahead of height $height"
+        exit 1
+    fi
+    echo "mining from height $height past settle_deadline $deadline"
+    new_blocks $((deadline - height + 2))
+    poc_wait_for_quote_state $quote CANCELLED 120
+    status=$(poc_quote_status $quote)
+    echo "$status"
+    echo "$status" | jq -e '.hold_state == "CANCELLED"' > /dev/null
+    current_height=$($bitcoin_cli getblockcount)
+    if ((current_height <= deadline)); then
+        echo "height $current_height is not past settle_deadline $deadline"
+        exit 1
+    fi
+    wait_until_lnd_invoice_state $payment_hash CANCELED
+    lnd_cli lookupinvoice $payment_hash | jq -e '[.htlcs[] | select(.state != "CANCELED")] | length == 0' > /dev/null
+    echo "bob's lightning payment failed after the mint cancelled the held HTLCs"
+    if poc_mint $quote > $poc_user_dir/mint-cancelled.json 2> $poc_user_dir/mint-cancelled.err; then
+        echo "minting a cancelled quote succeeded"
+        cat $poc_user_dir/mint-cancelled.json
+        exit 1
+    fi
+    echo "minting the cancelled quote failed: $(cat $poc_user_dir/mint-cancelled.err)"
+    echo "user balance after the swap: $(poc_user_balance_sat) sat (no ecash was minted)"
 fi
 
 

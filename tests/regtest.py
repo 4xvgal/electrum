@@ -260,3 +260,9 @@ class TestBolt11HoldSwap(RegtestShell):
 
     def test_deadline_check_aborts_before_funding(self):
         self.run_shell(['bolt11_hold_swap_deadline'], timeout=600)
+
+    def test_held_quote_is_cancelled_after_the_deadline(self):
+        self.run_shell(['bolt11_hold_swap_held_deadline'], timeout=600)
+
+    def test_user_offline_swap_is_settled_by_the_watcher(self):
+        self.run_shell(['bolt11_hold_swap_offline'], timeout=600)

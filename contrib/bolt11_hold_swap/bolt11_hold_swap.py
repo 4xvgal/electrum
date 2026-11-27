@@ -212,7 +212,7 @@ class CashuCli:
 
 class ElectrumChain:
 
-    def __init__(self, *, network, wallet, password, poll_interval, log):
+    def __init__(self, *, network, wallet=None, password=None, poll_interval, log):
         self.network = network
         self.wallet = wallet
         self.password = password
@@ -350,10 +350,10 @@ def wait_for_claim(*, chain, swap, funding_txid, funding_vout, log, timeout, int
         time.sleep(interval)
 
 
-def wait_for_ready(*, network, wallet, log, timeout, interval):
+def wait_for_ready(*, network, wallet=None, log, timeout, interval):
     deadline = time.time() + timeout
     while time.time() < deadline:
-        if network.is_connected() and wallet.is_up_to_date():
+        if network.is_connected() and (wallet is None or wallet.is_up_to_date()):
             return
         log("waiting for the network and the wallet to sync")
         time.sleep(interval)
@@ -371,6 +371,7 @@ def run_swap(
     hold_timeout=600,
     claim_timeout=3600,
     poll_interval=5,
+    exit_after_broadcast=False,
 ):
     summary = {}
     try:
@@ -465,6 +466,13 @@ def run_swap(
         swap.funding_txid = funding_txid
         chain.broadcast(funding_tx)
         log(f"broadcast funding tx {funding_txid}, refund material in {recovery_file}")
+
+        if exit_after_broadcast:
+            summary["status"] = "funded"
+            log(
+                f"exiting after the funding broadcast; settle mint quote {quote_id} with "
+                "bolt11_hold_watcher.py, then mint it with the cashu cli")
+            return summary
 
         claim_tx, preimage = wait_for_claim(
             chain=chain, swap=swap, funding_txid=funding_txid,
@@ -580,6 +588,9 @@ def parse_args(argv):
     swap.add_argument("--amount-sat", type=int, required=True, help="invoice amount in sat")
     swap.add_argument("--hold-timeout", type=float, default=600, help="seconds to wait for HELD")
     swap.add_argument("--claim-timeout", type=float, default=3600, help="wall-clock limit for the claim wait")
+    swap.add_argument(
+        "--exit-after-broadcast", action="store_true",
+        help="exit after broadcasting the funding tx, leaving the settle to bolt11_hold_watcher.py")
     add_cashu_arguments(swap)
     add_common_arguments(swap)
     refund = commands.add_parser(
@@ -590,7 +601,7 @@ def parse_args(argv):
     return parser.parse_args(argv)
 
 
-def start_daemon(args, log):
+def start_daemon(args, log, need_wallet=True):
     if args.mainnet:
         chain_name = "mainnet"
     elif args.testnet:
@@ -603,6 +614,12 @@ def start_daemon(args, log):
     config = SimpleConfig(options)
     config.get_selected_chain().set_as_network()
     daemon = Daemon(config, listen_jsonrpc=False)
+    chain = ElectrumChain(network=daemon.network, poll_interval=args.poll_interval, log=log)
+    if not need_wallet:
+        wait_for_ready(
+            network=daemon.network, log=log,
+            timeout=args.ready_timeout, interval=args.poll_interval)
+        return daemon, None, chain
     wallet_path = args.wallet or config.get_fallback_wallet_path()
     if not Path(wallet_path).exists():
         log(f"creating onchain wallet {wallet_path}")
@@ -613,9 +630,8 @@ def start_daemon(args, log):
     wait_for_ready(
         network=daemon.network, wallet=wallet, log=log,
         timeout=args.ready_timeout, interval=args.poll_interval)
-    chain = ElectrumChain(
-        network=daemon.network, wallet=wallet, password=args.password,
-        poll_interval=args.poll_interval, log=log)
+    chain.wallet = wallet
+    chain.password = args.password
     return daemon, wallet_path, chain
 
 
@@ -645,6 +661,7 @@ def main(argv=None):
                 hold_timeout=args.hold_timeout,
                 claim_timeout=args.claim_timeout,
                 poll_interval=args.poll_interval,
+                exit_after_broadcast=args.exit_after_broadcast,
             )
         print(json.dumps(summary))
     except Exception as e:

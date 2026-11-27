@@ -19,6 +19,7 @@ from electrum.wallet_db import WalletDB
 from electrum_ecc import ECPrivkey
 
 import bolt11_hold_swap as swap_script
+import bolt11_hold_watcher as watcher
 
 
 PREIMAGE = bytes(range(32))
@@ -318,11 +319,13 @@ class MockChain:
 
 class MockSwap:
 
-    def __init__(self, *, settle_deadline=SETTLE_DEADLINE, settle_failures=0, chain=None, claim_timeout=3600):
+    def __init__(self, *, settle_deadline=SETTLE_DEADLINE, settle_failures=0, chain=None, claim_timeout=3600,
+                 exit_after_broadcast=False):
         self.server = MockServer(pairs=CostTests.PAIRS)
         self.cli = MockCli(settle_deadline=settle_deadline, settle_failures=settle_failures)
         self.chain = chain or MockChain(txs={CLAIM_TXID: claim_tx()})
         self.claim_timeout = claim_timeout
+        self.exit_after_broadcast = exit_after_broadcast
         self.recovery_dir = Path(tempfile.mkdtemp()) / swap_script.RECOVERY_DIRNAME
 
     def run(self):
@@ -336,6 +339,7 @@ class MockSwap:
             hold_timeout=0,
             claim_timeout=self.claim_timeout,
             poll_interval=0,
+            exit_after_broadcast=self.exit_after_broadcast,
         )
 
     def recovery_file(self):
@@ -360,6 +364,17 @@ class MockSwapTests(unittest.TestCase):
         self.assertEqual(AMOUNT_SAT, summary["ecash_amount_sat"])
         self.assertEqual(PREIMAGE.hex(), summary["preimage"])
         self.assertEqual("quote-1", summary["quote"])
+
+    def test_exits_after_the_funding_broadcast(self):
+        harness = MockSwap(exit_after_broadcast=True)
+        summary = harness.run()
+        self.assertEqual("funded", summary["status"])
+        self.assertEqual(FUNDING_TXID, summary["funding_txid"])
+        self.assertEqual("quote-1", summary["quote"])
+        self.assertNotIn("ecash_amount_sat", summary)
+        self.assertEqual([FUNDING_TXID], [tx.txid() for tx in harness.chain.broadcast_txs])
+        self.assertEqual(["quote", "status"], harness.cli.calls)
+        self.assertEqual(str(harness.recovery_file()), summary["recovery_file"])
 
     def test_persists_refund_material_before_broadcast(self):
         harness = MockSwap()
@@ -496,6 +511,93 @@ class RefundTests(unittest.TestCase):
         with self.assertRaises(swap_script.SwapAbort):
             self.run_refund(chain)
         self.assertEqual([], chain.broadcast_txs)
+
+
+class WatcherTests(unittest.TestCase):
+
+    def recovery(self, **overrides):
+        recovery = {
+            "payment_hash": PAYMENT_HASH.hex(),
+            "refund_privkey": REFUND_PRIVKEY.hex(),
+            "redeem_script": REDEEM_SCRIPT.hex(),
+            "lockup_address": LOCKUP_ADDRESS,
+            "locktime": LOCKTIME,
+            "settle_deadline": SETTLE_DEADLINE,
+            "funding_txid": FUNDING_TXID,
+            "funding_vout": 0,
+            "onchain_amount_sat": ONCHAIN_AMOUNT_SAT,
+            "lightning_amount_sat": AMOUNT_SAT,
+            "quote": "quote-1",
+        }
+        recovery.update(overrides)
+        return recovery
+
+    def watch(self, chain, cli=None, **overrides):
+        return watcher.watch_recovery(
+            recovery=self.recovery(**overrides), chain=chain, cli=cli or MockCli(),
+            log=lambda message: None, interval=0)
+
+    def test_settles_when_the_claim_reveals_the_preimage(self):
+        chain = MockChain(txs={DUST_TXID: dust_tx(), CLAIM_TXID: claim_tx()})
+        cli = MockCli()
+        summary = self.watch(chain, cli=cli)
+        self.assertEqual("settled", summary["status"])
+        self.assertEqual(CLAIM_TXID, summary["claim_txid"])
+        self.assertEqual(PREIMAGE.hex(), summary["preimage"])
+        self.assertEqual("quote-1", summary["quote"])
+        self.assertEqual(["settle"], cli.calls)
+        self.assertEqual([], chain.broadcast_txs)
+
+    def test_retries_the_settle_until_the_mint_accepts_it(self):
+        chain = MockChain(txs={CLAIM_TXID: claim_tx()})
+        cli = MockCli(settle_failures=1)
+        summary = self.watch(chain, cli=cli)
+        self.assertEqual("settled", summary["status"])
+        self.assertEqual(2, cli.calls.count("settle"))
+
+    def test_keeps_the_recovery_material_when_the_settle_gives_up(self):
+        chain = MockChain(txs={CLAIM_TXID: claim_tx()})
+        cli = MockCli(settle_failures=5)
+        with self.assertRaises(swap_script.SwapAbort) as context:
+            self.watch(chain, cli=cli, settle_deadline=HEIGHT - 1)
+        details = context.exception.details
+        self.assertEqual("quote-1", details["quote"])
+        self.assertEqual(CLAIM_TXID, details["claim_txid"])
+        self.assertEqual(PREIMAGE.hex(), details["preimage"])
+        self.assertEqual(1, cli.calls.count("settle"))
+
+    def test_stops_when_the_deadline_passes_without_a_claim(self):
+        chain = MockChain(txs={DUST_TXID: dust_tx()}, height=SETTLE_DEADLINE + 1)
+        cli = MockCli()
+        with self.assertRaises(swap_script.SwapAbort) as context:
+            self.watch(chain, cli=cli)
+        self.assertIn("settle_deadline", str(context.exception))
+        self.assertEqual("quote-1", context.exception.details["quote"])
+        self.assertEqual([], cli.calls)
+
+    def test_stops_when_the_lockup_was_refunded_without_a_preimage(self):
+        chain = MockChain(
+            txs={SELF_REFUND_TXID: FakeTx(SELF_REFUND_TXID, [FakeInput([], FakePrevout(FUNDING_TXID, 0))])},
+            height=LOCKTIME,
+        )
+        cli = MockCli()
+        with self.assertRaises(swap_script.SwapAbort) as context:
+            self.watch(chain, cli=cli)
+        self.assertIn("without revealing the preimage", str(context.exception))
+        self.assertEqual([], cli.calls)
+
+    def test_reads_every_recovery_file_in_a_directory(self):
+        directory = Path(tempfile.mkdtemp())
+        for name in ("b", "a"):
+            (directory / f"{name}.json").write_text("{}")
+        self.assertEqual(
+            [directory / "a.json", directory / "b.json"], watcher.recovery_files(directory))
+        single = directory / "a.json"
+        self.assertEqual([single], watcher.recovery_files(single))
+
+    def test_rejects_a_directory_without_recovery_files(self):
+        with self.assertRaises(swap_script.SwapAbort):
+            watcher.recovery_files(Path(tempfile.mkdtemp()))
 
 
 class RefundTxTests(unittest.TestCase):
