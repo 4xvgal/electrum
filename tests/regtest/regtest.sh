@@ -177,6 +177,130 @@ function assert_utxo_exists()
     fi
 }
 
+
+lnd_dir=/tmp/lnd-mint
+lnd_container=electrum-regtest-lnd
+lnd_image=${LND_IMAGE:-lightninglabs/lnd:v0.21.8-beta}
+
+function lnd_available()
+{
+    command -v docker > /dev/null && docker image inspect $lnd_image > /dev/null 2>&1
+}
+
+function lnd_cli()
+{
+    docker exec $lnd_container lncli --network=regtest "$@"
+}
+
+function lnd_init()
+{
+    rm -rf $lnd_dir 2> /dev/null || true
+    if [[ -e $lnd_dir ]]; then
+        docker run --rm -v /tmp:/cleanup --entrypoint sh $lnd_image -c "rm -rf /cleanup/$(basename $lnd_dir)"
+    fi
+}
+
+function lnd_start()
+{
+    if ! lnd_available; then
+        echo "docker or image $lnd_image not available, cannot start the mint LND node"
+        exit 1
+    fi
+    mkdir -p $lnd_dir
+    docker rm -f $lnd_container > /dev/null 2>&1 || true
+    LND_DIR=$lnd_dir LND_IMAGE=$lnd_image ./tests/regtest/run_lnd.sh > /tmp/lnd-mint.log 2>&1 &
+    wait_until_lnd_ready
+}
+
+function lnd_stop()
+{
+    docker stop $lnd_container > /dev/null 2>&1 || true
+    declare -i elapsed_sec=0
+    while docker inspect $lnd_container > /dev/null 2>&1; do
+        if ((elapsed_sec > 30)); then
+            echo "container $lnd_container did not stop"
+            exit 1
+        fi
+        sleep 1
+        elapsed_sec=$((elapsed_sec + 1))
+    done
+}
+
+function wait_until_lnd_ready()
+{
+    msg="wait until lnd is synced to chain"
+    declare -i timeout_sec=60
+    declare -i elapsed_sec=0
+
+    while ! lnd_cli getinfo 2> /dev/null | jq -e '.synced_to_chain' > /dev/null 2>&1; do
+        state=$(docker inspect --format '{{.State.Status}}' $lnd_container 2> /dev/null || true)
+        if [[ $state == exited || $state == dead ]]; then
+            echo "container $lnd_container stopped: $state"
+            cat /tmp/lnd-mint.log
+            exit 1
+        fi
+        if ((elapsed_sec > timeout_sec)); then
+            printf "Timeout of %i s exceeded\n" "$elapsed_sec"
+            cat /tmp/lnd-mint.log
+            exit 1
+        fi
+        sleep 1
+        elapsed_sec=$((elapsed_sec + 1))
+        msg="$msg."
+        printf "$msg\r"
+    done
+    printf "\n"
+}
+
+function wait_until_lnd_channel_active()
+{
+    msg="wait until lnd sees channel with $1 active"
+    declare -i timeout_sec=60
+    declare -i elapsed_sec=0
+
+    while ! lnd_cli listchannels 2> /dev/null | jq -e --arg pk "$1" '.channels[] | select(.remote_pubkey == $pk and .active)' > /dev/null 2>&1; do
+        if ((elapsed_sec > timeout_sec)); then
+            printf "Timeout of %i s exceeded\n" "$elapsed_sec"
+            exit 1
+        fi
+        sleep 1
+        elapsed_sec=$((elapsed_sec + 1))
+        msg="$msg."
+        printf "$msg\r"
+    done
+    printf "\n"
+}
+
+function wait_until_peer_connected()
+{
+    msg="wait until $1 sees peer $2"
+    cmd="./run_electrum --regtest -D /tmp/$1"
+    declare -i timeout_sec=30
+    declare -i elapsed_sec=0
+
+    while ! $cmd list_peers 2> /dev/null | jq -e --arg pk "$2" '.[] | select(.node_id == $pk and .initialized)' > /dev/null 2>&1; do
+        if ((elapsed_sec > timeout_sec)); then
+            printf "Timeout of %i s exceeded\n" "$elapsed_sec"
+            exit 1
+        fi
+        sleep 1
+        elapsed_sec=$((elapsed_sec + 1))
+        msg="$msg."
+        printf "$msg\r"
+    done
+    printf "\n"
+}
+
+if [[ ${2:-} == "lnd" ]]; then
+    case $1 in
+        init) lnd_init ;;
+        start) lnd_start ;;
+        stop) lnd_stop ;;
+        *) echo "unsupported lnd action: $1"; exit 1 ;;
+    esac
+    exit 0
+fi
+
 if [[ $# -eq 0 ]]; then
     echo "syntax: init|start|open|status|pay|close|stop"
     exit 1
@@ -301,6 +425,24 @@ if [[ $1 == "swapserver_success_forward" ]]; then
     new_blocks 1
     wait_until_spent $funding_txid 0
     wait_until_htlcs_settled bob
+fi
+
+
+if [[ $1 == "swapserver_lnd_channel" ]]; then
+    wait_for_balance bob 1
+    echo "lnd connects to swapserver"
+    bob_node=$($bob nodeid)
+    bob_pubkey=${bob_node%%@*}
+    lnd_pubkey=$(lnd_cli getinfo | jq -r ".identity_pubkey")
+    lnd_cli connect $bob_node
+    wait_until_peer_connected bob $lnd_pubkey
+    echo "swapserver opens channel to lnd"
+    channel=$($bob open_channel $lnd_pubkey 0.05 --password='')
+    echo "channel outpoint: $channel"
+    new_blocks 3
+    wait_until_channel_open bob
+    wait_until_lnd_channel_active $bob_pubkey
+    lnd_cli listchannels | jq '.channels[] | {remote_pubkey, local_balance, remote_balance, active}'
 fi
 
 

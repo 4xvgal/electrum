@@ -1,4 +1,5 @@
 import os
+import shutil
 import sys
 import unittest
 import subprocess
@@ -80,20 +81,35 @@ class TestLightningAB(TestLightning):
         self.run_shell(['lnwatcher_waits_until_fees_go_down'])
 
 
-class TestLightningSwapserver(TestLightning):
-    agents = {
-        'alice': {
-            'use_gossip': 'false',
-            'swapserver_url': 'http://localhost:5455',
-            'nostr_relays': "''",
-        },
-        'bob': {
-            'lightning_listen': 'localhost:9735',
-            'plugins.swapserver.enabled': 'true',
-            'plugins.swapserver.port': '5455',
-            'nostr_relays': "''",
-        }
+SWAPSERVER_AGENTS = {
+    'alice': {
+        'use_gossip': 'false',
+        'swapserver_url': 'http://localhost:5455',
+        'nostr_relays': "''",
+    },
+    'bob': {
+        'lightning_listen': 'localhost:9735',
+        'plugins.swapserver.enabled': 'true',
+        'plugins.swapserver.port': '5455',
+        'nostr_relays': "''",
     }
+}
+
+LND_DOCKER_IMAGE = os.environ.get('LND_IMAGE', 'lightninglabs/lnd:v0.21.8-beta')
+
+
+def _lnd_available() -> bool:
+    if not shutil.which('docker'):
+        return False
+    return subprocess.run(['docker', 'image', 'inspect', LND_DOCKER_IMAGE],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+
+
+LND_AVAILABLE = _lnd_available()
+
+
+class TestLightningSwapserver(TestLightning):
+    agents = SWAPSERVER_AGENTS
 
     def test_swapserver_success_forward(self):
         self.run_shell(['swapserver_success_forward'])
@@ -107,6 +123,13 @@ class TestLightningSwapserver(TestLightning):
     def test_swapserver_refund(self):
         self.run_shell(['swapserver_refund'])
 
+
+class TestLightningSwapserverLnd(TestLightning):
+    agents = {**SWAPSERVER_AGENTS, 'lnd': {}}
+
+    @unittest.skipUnless(LND_AVAILABLE, f"docker or image {LND_DOCKER_IMAGE} not available")
+    def test_swapserver_lnd_channel(self):
+        self.run_shell(['swapserver_lnd_channel'])
 
 
 class TestLightningWatchtower(TestLightning):
