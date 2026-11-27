@@ -128,7 +128,7 @@ function poc_follow()
 
 function poc_events_names()
 {
-    jq -r '.event' "$poc_events" | paste -sd, -
+    jq -r 'select(.event != "height") | .event' "$poc_events" | paste -sd, -
 }
 
 function poc_events_assert()
