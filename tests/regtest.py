@@ -221,6 +221,7 @@ class TestLightningJITTrampoline(TestLightningJIT):
 POC_ELECTRUM = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 POC_ROOT = os.path.dirname(POC_ELECTRUM)
 POC_STACK = os.path.join(POC_ROOT, 'scripts', 'poc-stack.sh')
+POC_CASES = os.path.join(POC_ROOT, 'scripts', 'poc-case.sh')
 POC_PYTHON = os.path.join(POC_ELECTRUM, 'env', 'bin', 'python')
 POC_CDK_BINARIES = [
     os.path.join(POC_ROOT, 'cdk', 'target', 'debug', 'cdk-mintd'),
@@ -232,7 +233,9 @@ POC_CDK_BINARIES = [
 def _poc_stack_available() -> bool:
     if not (LND_AVAILABLE and shutil.which('cargo') and shutil.which('bitcoind')):
         return False
-    if not (os.access(POC_STACK, os.X_OK) and os.access(POC_PYTHON, os.X_OK)):
+    if not (os.access(POC_STACK, os.X_OK) and os.access(POC_CASES, os.X_OK)):
+        return False
+    if not os.access(POC_PYTHON, os.X_OK):
         return False
     return all(os.access(binary, os.X_OK) for binary in POC_CDK_BINARIES)
 
@@ -243,26 +246,33 @@ POC_STACK_AVAILABLE = _poc_stack_available()
 @unittest.skipUnless(
     POC_STACK_AVAILABLE and os.environ.get('POC_E2E'),
     "set POC_E2E=1 and run 'POC_E2E=1 ./env/bin/python -m unittest tests.regtest.TestBolt11HoldSwap' "
-    f"on its own; it brings up and tears down the whole bolt11_hold stack in {POC_ROOT}"
+    f"on its own; it reuses or brings up the bolt11_hold stack in {POC_ROOT} and leaves it up "
+    "for the next run. Single cases: scripts/poc-case.sh happy|offline|held|abort|m1"
 )
 class TestBolt11HoldSwap(RegtestShell):
 
+    @staticmethod
+    def run_case(name, timeout=300):
+        process = subprocess.Popen([POC_CASES, name], stderr=subprocess.STDOUT, stdout=subprocess.PIPE, universal_newlines=True)
+        for line in iter(process.stdout.readline, ''):
+            sys.stdout.write(line)
+            sys.stdout.flush()
+        process.wait(timeout=timeout)
+        process.stdout.close()
+        assert process.returncode == 0
+
     @classmethod
     def setUpClass(cls):
-        cls.run_shell(['poc_stack_up'], timeout=900)
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.run_shell(['poc_stack_down'], timeout=120)
+        cls.run_case('stack', timeout=450)
 
     def test_swap_onchain_btc_for_ecash(self):
-        self.run_shell(['bolt11_hold_swap'], timeout=600)
+        self.run_case('happy')
 
     def test_deadline_check_aborts_before_funding(self):
-        self.run_shell(['bolt11_hold_swap_deadline'], timeout=600)
+        self.run_case('abort')
 
     def test_held_quote_is_cancelled_after_the_deadline(self):
-        self.run_shell(['bolt11_hold_swap_held_deadline'], timeout=600)
+        self.run_case('held')
 
     def test_user_offline_swap_is_settled_by_the_watcher(self):
-        self.run_shell(['bolt11_hold_swap_offline'], timeout=600)
+        self.run_case('offline')
