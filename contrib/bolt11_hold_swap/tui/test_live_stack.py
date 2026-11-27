@@ -33,6 +33,7 @@ async def test_live_auto_case_against_the_stack():
         assert "RESULT auto PASS" in result, result
         assert app.state.settles_by() == "mint"
         assert app.state.phase() == "done"
-        assert "settled by mint" in str(app.query_one("#detail", Static).content)
-        assert "+400,000" in str(app.query_one("#ecash", Static).content)
-        assert "done" in app.query_one("#step-minted").classes
+        assert "SETTLED" in str(app.query_one("#mint", Static).content)
+        assert "H \u2192 P \u2713 (mint)" in str(app.query_one("#mint", Static).content)
+        assert "+400,000" in str(app.query_one("#client", Static).content)
+        assert "mint ecash" in str(app.query_one("#lane-body", Static).content)

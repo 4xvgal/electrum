@@ -13,90 +13,29 @@ from rich.markup import escape
 from textual import work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.containers import Horizontal, VerticalScroll
 from textual.widgets import Button, Footer, Static
 
 CASES = ("happy", "auto", "offline", "held", "abort")
 
-STEP_ORDER = (
-    "started",
-    "swap_requested",
-    "quote_created",
-    "held",
-    "checks_passed",
-    "funded",
-    "offline",
-    "watch_started",
-    "claimed",
-    "settled",
-    "minted",
-)
-
 QUIET_EVENTS = {"balances", "height"}
-
-EVENT_EDGES = {
-    "held": "htlc",
-    "checks_passed": "htlc",
-    "funded": "lockup",
-    "offline": "claim",
-    "watch_started": "claim",
-    "claimed": "claim",
-    "settled": "settle",
-    "minted": "ecash",
-}
-
-DASH_FRAMES = ("\u2500\u2500\u25b6", "\u2500\u254c\u25b6", "\u254c\u25b6\u2500", "\u254c\u2500\u25b6")
-
-FLOW_STYLES = {
-    "future": "dim",
-    "done": "green",
-    "active": "bold yellow",
-    "blocked": "bold red",
-    "cancelled": "bold red",
-}
-
-FLOW_ARROWS = {
-    "future": "\u2504\u2504\u25b6",
-    "done": "\u2500\u2500\u25b6",
-    "blocked": "\u2500\u2500\u2717",
-    "cancelled": "\u2500\u2500\u2717",
-}
 
 LOCKED = "\U0001f512"
 UNLOCKED = "\U0001f513"
-BAR_WIDTH = 28
+CANCELLED = "\u2716"
+CHAIN = "\u26d3"
 
-STEP_LABELS = {
-    "started": "swap started",
-    "swap_requested": "swap requested",
-    "quote_created": "mint quote",
-    "held": "HELD",
-    "checks_passed": "deadline check",
-    "funded": "funding broadcast",
-    "offline": "client offline",
-    "watch_started": "watcher watching",
-    "claimed": "lockup claimed",
-    "settled": "quote settled",
-    "minted": "ecash minted",
+CARD_LINES = 6
+
+CARD_TITLES = {
+    "client": "Client (user)",
+    "bob": "Swap server (bob)",
+    "mint": "Mint",
 }
 
-OPTIONAL_STEPS = {"offline", "watch_started"}
-
-STAGE_STEPS = {
-    "mint_info": "started",
-    "fee_estimate": "started",
-    "swap_request": "swap_requested",
-    "quote": "quote_created",
-    "held": "held",
-    "checks": "checks_passed",
-    "funding": "funded",
-    "claim": "claimed",
-    "refund": "claimed",
-    "settle": "settled",
-    "mint": "minted",
-}
-
-ICONS = {"pending": "\u00b7", "active": "\u25b8", "done": "\u2714", "failed": "\u2718"}
+LANE_COLUMNS = {"Client": 0, "bob": 37, "Mint": 70, "watcher": 100}
+LANE_WIDTH = 110
+BAR_WIDTH = 112
 
 
 def fmt_sat(value):
@@ -251,35 +190,6 @@ class SwapState:
             return "failed"
         return "done"
 
-    def failed_step(self):
-        terminal = self.terminal()
-        if terminal is None or terminal.get("event") not in ("aborted", "failed"):
-            return None
-        return STAGE_STEPS.get(terminal.get("stage"))
-
-    def steps(self):
-        seen = set(self.names)
-        shown = [step for step in STEP_ORDER if step in seen or step not in OPTIONAL_STEPS]
-        failed = self.failed_step()
-        active = None
-        if self.phase() == "running":
-            for step in shown:
-                if step not in seen:
-                    active = step
-                    break
-        rows = []
-        for step in shown:
-            if step == failed:
-                status = "failed"
-            elif step in seen:
-                status = "done"
-            elif step == active:
-                status = "active"
-            else:
-                status = "pending"
-            rows.append((step, STEP_LABELS[step], status))
-        return rows
-
     def settles_by(self):
         offline = self.find("offline")
         return offline.get("settles_by") if offline else None
@@ -290,34 +200,28 @@ class SwapState:
                 return record.get("event")
         return None
 
+    def amount_sat(self):
+        started = self.find("started")
+        amount = started.get("amount_sat") if started else None
+        return amount if isinstance(amount, int) else None
+
+    def auto_settle(self):
+        started = self.find("started")
+        return bool(started.get("auto_settle")) if started else False
+
+    def funded_amount(self):
+        funded = self.find("funded")
+        amount = funded.get("onchain_sat") if funded else None
+        return amount if isinstance(amount, int) else None
+
+    def knows_p(self):
+        return "claimed" in self.names and "offline" not in self.names
+
     def cancelled(self):
         terminal = self.terminal()
         if terminal is None or terminal.get("event") != "failed":
             return False
         return "cancel" in str(terminal.get("error")).lower()
-
-    def edge_states(self):
-        seen = set(self.names)
-        states = {
-            "htlc": "done" if "held" in seen else "future",
-            "lockup": "done" if "funded" in seen else "future",
-            "claim": "done" if "claimed" in seen else "future",
-            "settle": "done" if "settled" in seen else "future",
-            "ecash": "done" if "minted" in seen else "future",
-        }
-        phase = self.phase()
-        if phase == "aborted":
-            states["lockup"] = "blocked"
-        elif self.cancelled():
-            states["htlc"] = "cancelled"
-            states["settle"] = "blocked"
-        elif phase == "failed":
-            states["settle"] = "blocked"
-        if phase == "running":
-            active = EVENT_EDGES.get(self.last_event())
-            if active is not None:
-                states[active] = "active"
-        return states
 
     def tip_height(self):
         heights = [
@@ -365,16 +269,6 @@ class SwapState:
             "margin": self.settle_margin(),
         }
 
-    def held_margin(self):
-        held = self.find("held")
-        if not held:
-            return None
-        deadline = held.get("settle_deadline")
-        locktime = held.get("locktime")
-        if isinstance(deadline, int) and isinstance(locktime, int):
-            return deadline - locktime
-        return None
-
 
 class PacingQueue:
 
@@ -420,52 +314,262 @@ class PacingQueue:
         return self.items.pop(0)
 
 
-def flow_actor(state, name):
-    if name == "Mint":
-        if "settled" in state.names:
-            return f"Mint {UNLOCKED}"
-        if "held" in state.names:
-            return f"Mint {LOCKED}"
-    if name == "Lockup":
-        if "claimed" in state.names or "refunded" in state.names:
-            return f"Lockup {UNLOCKED}"
-        if "funded" in state.names:
-            return f"Lockup {LOCKED}"
-    return name
+def client_lines(state):
+    lines = [
+        f"on-chain {fmt_sat(state.balance(0))} {fmt_delta(state.delta(0))}",
+        f"ecash {fmt_sat(state.ecash_current())} {fmt_delta(state.ecash_delta())}",
+    ]
+    if "claimed" in state.names:
+        lines.append(f"lockup {UNLOCKED} claimed by bob")
+    elif "refunded" in state.names:
+        lines.append(f"lockup {UNLOCKED} refunded")
+    elif "funded" in state.names:
+        lines.append(f"lockup {LOCKED} {fmt_sat(state.funded_amount())}")
+    elif state.phase() == "aborted":
+        lines.append("lockup \u2014 never funded")
+    else:
+        lines.append("lockup \u2014 none")
+    lines.append("knows: H, P" if state.knows_p() else "knows: H")
+    lines.append(client_status(state))
+    lines.append(client_note(state))
+    return lines
 
 
-def flow_rows(state, frame=0):
-    states = state.edge_states()
+def client_status(state):
+    if "offline" in state.names:
+        return "[yellow]OFFLINE \U0001f4a4[/yellow]"
+    if state.phase() == "done":
+        return "[green]DONE[/green]"
+    if state.phase() == "failed":
+        return "[red]FAILED[/red]"
+    return "[green]ONLINE[/green]"
+
+
+def client_note(state):
     phase = state.phase()
-    seen = set(state.names)
-    cancelled = state.cancelled()
-    started = state.find("started")
-    amount = started.get("amount_sat") if started else None
-    htlc_label = f"HTLC {amount:,}" if isinstance(amount, int) else "HTLC"
-    if not cancelled:
-        htlc_label += " HELD"
+    if phase == "aborted":
+        held = state.find("held")
+        margin = state.settle_margin()
+        deadline = held.get("settle_deadline") if held else None
+        locktime = held.get("locktime") if held else None
+        if isinstance(deadline, int) and isinstance(locktime, int) and margin is not None:
+            if deadline <= locktime + margin:
+                return "[red]\u26d4 refuse to fund: D \u2264 T + margin[/red]"
+        return "[red]\u26d4 refuse to fund[/red]"
+    if phase == "failed":
+        lost = state.delta(0)
+        if not isinstance(lost, int):
+            funded = state.funded_amount()
+            lost = -funded if funded is not None else None
+        if isinstance(lost, int) and lost < 0:
+            return f"[red]{lost:+,} lost[/red]"
+        return "[red]funds at risk[/red]"
+    return ""
+
+
+def bob_lines(state):
+    amount = state.amount_sat()
+    ln_out = fmt_sat(amount) if amount is not None else "\u2014"
+    lines = [f"LN out {ln_out}"]
+    if "claimed" in state.names:
+        lines.append(f"lockup {UNLOCKED} claimed")
+    elif "funded" in state.names:
+        lines.append(f"lockup {LOCKED} {fmt_sat(state.funded_amount())}")
+    else:
+        lines.append("lockup \u2014")
+    lines.append("knows: P (secret)" if amount is not None else "knows: \u2014")
+    if state.cancelled():
+        lines.append("[red]quote cancelled[/red]")
+    elif "claimed" in state.names:
+        lines.append("[green]claimed[/green]")
+    elif "funded" in state.names:
+        lines.append("waiting to claim")
+    elif "held" in state.names:
+        lines.append("waiting funding")
+    else:
+        lines.append("waiting swap")
+    lines.append("")
+    lines.append("")
+    return lines
+
+
+def mint_lines(state):
+    minted = state.find("minted")
+    held = state.find("held")
     settled = state.find("settled")
-    actor = str(settled.get("by")) if settled and settled.get("by") else (
-        state.settles_by() or "client")
-    lockup_label = "bob claimed, user lost" if cancelled else "BTC lockup"
-    rows = []
-    for edge, src, label, dst in (
-        ("htlc", "bob", htlc_label, "Mint"),
-        ("lockup", "User", lockup_label, "Lockup"),
-        ("claim", "Lockup", "claim, P revealed", "bob"),
-        ("settle", actor, "settle(P)", "Mint"),
-        ("ecash", "Mint", "ecash", "User"),
+    lines = [
+        "issued " + (fmt_sat(minted.get("amount")) if minted else "\u2014"),
+    ]
+    if state.cancelled():
+        lines.append(f"HTLC {CANCELLED} CANCELLED")
+    elif "settled" in state.names:
+        lines.append(f"HTLC {UNLOCKED} SETTLED")
+    elif "held" in state.names:
+        lines.append(f"HTLC HELD {LOCKED}")
+    else:
+        lines.append("HTLC \u2014 waiting")
+    if "claimed" in state.names or settled is not None:
+        by = settled.get("by") if settled else (state.settles_by() or "bob")
+        lines.append(f"H \u2192 P \u2713 ({by})")
+    else:
+        lines.append("knows: H")
+    if state.cancelled():
+        lines.append("[red]CANCELLED[/red]")
+    elif "settled" in state.names:
+        lines.append("[green]SETTLED[/green]")
+    elif state.phase() == "failed":
+        lines.append("[red]settle failed[/red]")
+    elif "held" in state.names:
+        if state.settles_by() == "mint" and "funded" in state.names:
+            lines.append("[yellow]\U0001f441 WATCHING lockup[/yellow]")
+        else:
+            lines.append(f"HELD, deadline {held.get('settle_deadline')}")
+    else:
+        lines.append("waiting HTLC")
+    lines.append("")
+    lines.append("")
+    return lines
+
+
+def acting_cards(state):
+    name = state.last_event()
+    if name in ("started", "checks_passed", "aborted", "funded", "offline", "refunded"):
+        return {"client"}
+    if name in ("swap_requested", "claimed"):
+        return {"bob"}
+    if name == "settled":
+        settled = state.find("settled")
+        return {"client"} if settled is not None and settled.get("by") == "client" else {"mint"}
+    if name is None:
+        return set()
+    return {"mint"}
+
+
+def card_panels(state):
+    acting = acting_cards(state)
+    panels = []
+    for widget_id, builder in (
+        ("client", client_lines),
+        ("bob", bob_lines),
+        ("mint", mint_lines),
     ):
-        status = states[edge]
-        if cancelled and edge == "lockup":
-            status = "blocked"
-        style = FLOW_STYLES[status]
-        arrow = DASH_FRAMES[frame % len(DASH_FRAMES)] if status == "active" else FLOW_ARROWS[status]
-        note = "  [red]CANCELLED[/red]" if cancelled and edge == "htlc" else ""
-        rows.append(f"[{style}]{src} \u2500\u2500\u2500 {label} {arrow} {flow_actor(state, dst)}[/{style}]{note}")
-    if phase == "running" and "offline" in seen and "settled" not in seen:
-        rows.append(f"[yellow]\u00b7 watching lockup ({escape(str(actor))})[/yellow]")
+        lines = builder(state)
+        lines = (lines + [""] * CARD_LINES)[:CARD_LINES]
+        panels.append({
+            "id": widget_id,
+            "title": CARD_TITLES[widget_id],
+            "lines": lines,
+            "acting": widget_id in acting,
+        })
+    return panels
+
+
+def lane_diagram(src, dst, label, *, chain=False):
+    canvas = [" "] * LANE_WIDTH
+    for column in LANE_COLUMNS.values():
+        canvas[column] = "\u2502"
+
+    def put(index, text):
+        for offset, char in enumerate(text):
+            if 0 <= index + offset < LANE_WIDTH:
+                canvas[index + offset] = char
+
+    put(LANE_COLUMNS[src], src)
+    if src == dst:
+        put(LANE_COLUMNS[src] + len(src) + 1, f"\u27f2 {label}")
+        return "".join(canvas).rstrip()
+    put(LANE_COLUMNS[dst], dst)
+    left, right = sorted((src, dst), key=lambda name: LANE_COLUMNS[name])
+    x0 = LANE_COLUMNS[left] + len(left) + 1
+    x1 = LANE_COLUMNS[right] - 2
+    if chain:
+        if left == src:
+            put(x0, CHAIN)
+            x0 += 2
+        else:
+            put(x1, CHAIN)
+            x1 -= 2
+    if dst == right:
+        head_at = x1
+        start, end = x0, x1 - 1
+    else:
+        head_at = x0
+        start, end = x0 + 1, x1
+    for index in range(start, end + 1):
+        canvas[index] = "\u2500"
+    canvas[head_at] = "\u25b6" if dst == right else "\u25c0"
+    room = max(0, end - start + 1)
+    put(start + max(0, (room - len(label)) // 2), label[:room])
+    return "".join(canvas).rstrip()
+
+
+def lane_event(state, record):
+    name = record.get("event")
+    if name == "started":
+        return lane_diagram("Client", "bob", "swap request")
+    if name == "swap_requested":
+        return lane_diagram("bob", "Client", "H + lockup script")
+    if name == "quote_created":
+        label = "quote(H, lockup)" if state.auto_settle() else "quote(H)"
+        return lane_diagram("Client", "Mint", label)
+    if name == "held":
+        return lane_diagram("bob", "Mint", "pay HTLC \u2192 HELD")
+    if name == "checks_passed":
+        return lane_diagram("Client", "Client", "checks ok")
+    if name == "aborted":
+        return lane_diagram("Client", "Client", "\u26d4 refuse to fund")
+    if name == "funded":
+        return lane_diagram("Client", "bob", "fund lockup", chain=True)
+    if name == "offline":
+        return lane_diagram("Client", "Client", "offline \U0001f4a4")
+    if name == "watch_started":
+        return lane_diagram("watcher", "Mint", "watching lockup", chain=True)
+    if name == "claimed":
+        return lane_diagram("bob", "Mint", "claim, P revealed", chain=True)
+    if name == "settled":
+        by = str(record.get("by"))
+        if by == "mint":
+            return lane_diagram("Mint", "Mint", "settle(P) by mint")
+        if by == "watcher":
+            return lane_diagram("watcher", "Mint", "settle(P) by watcher")
+        return lane_diagram("Client", "Mint", f"settle(P) by {by}")
+    if name == "minted":
+        return lane_diagram("Mint", "Client", "mint ecash")
+    if name == "refunded":
+        return lane_diagram("bob", "Client", "refund lockup", chain=True)
+    if name == "failed":
+        if state.cancelled():
+            return lane_diagram("Mint", "Mint", "cancelled")
+        return lane_diagram("Mint", "Mint", f"failed at {record.get('stage')}")
+    return None
+
+
+def lane_rows(state):
+    rows = []
+    for record in state.events:
+        if record.get("event") in QUIET_EVENTS:
+            continue
+        text = lane_event(state, record)
+        if text is None:
+            continue
+        name = record.get("event")
+        bad = name in ("aborted", "failed")
+        rows.append({"text": text, "event": name, "bad": bad, "current": False})
+    if rows:
+        rows[-1]["current"] = True
     return rows
+
+
+def lane_text(state):
+    rows = lane_rows(state)
+    lines = []
+    for row in rows:
+        if row["current"]:
+            style = "bold red" if row["bad"] else "bold"
+            lines.append(f"[{style}]\u25b6 {escape(row['text'])}[/{style}]")
+        else:
+            lines.append(f"[dim]  {escape(row['text'])}[/dim]")
+    return "\n".join(lines)
 
 
 def heightbar_rows(state, width=BAR_WIDTH):
@@ -508,19 +612,12 @@ class SwapApp(App):
     CSS = """
     Screen { layout: vertical; }
     #title { height: 1; background: $primary; color: $text; padding: 0 1; text-style: bold; }
-    #body { height: 1fr; }
-    #onchain-column { width: 30; }
-    #middle-column { width: 1fr; }
-    #right-column { width: 38; }
-    .panel { height: auto; border: round $primary; padding: 0 1; margin: 0 1 1 1; }
-    #flow { height: auto; border: round $primary; padding: 0 1; margin: 0 1 1 1; }
-    #timeline { height: 1fr; border: round $primary; padding: 0 1; margin: 0 1 1 1; }
-    .step { height: 1; }
-    .step.pending { color: $text-disabled; }
-    .step.active { color: $warning; text-style: bold; }
-    .step.done { color: $success; }
-    .step.failed { color: $error; text-style: bold; }
-    #detail { height: auto; padding: 0 1; margin: 0 1 1 1; }
+    #cards { height: 8; }
+    .card { width: 1fr; height: 8; border: round $primary; padding: 0 1; }
+    .card.acting { border: round $warning; }
+    .card.flash { background: $warning 25%; }
+    #lane { height: 1fr; border: round $primary; padding: 0 1; }
+    #heightbar { height: 5; border: round $primary; padding: 0 1; margin: 0 1; }
     #controls { height: 3; padding: 0 1; }
     #controls Button { margin: 0 1 0 0; min-width: 12; }
     #mode { height: 1; padding: 0 1; color: $text-muted; }
@@ -555,21 +652,17 @@ class SwapApp(App):
         self.pending_result = None
         self.mode_text = ""
         self.mode_displayed = None
-        self.flow_frame = 0
+        self.card_cache = {}
 
     def compose(self) -> ComposeResult:
         yield Static(f"bolt11_hold demo \u2014 {self.SUB_TITLE}", id="title")
-        with Horizontal(id="body"):
-            with Vertical(id="onchain-column"):
-                yield Static(id="onchain", classes="panel")
-            with Vertical(id="middle-column"):
-                yield Static(id="flow")
-                yield VerticalScroll(id="timeline")
-                yield Static(id="detail")
-            with Vertical(id="right-column"):
-                yield Static(id="ecash", classes="panel")
-                yield Static(id="held", classes="panel")
-                yield Static(id="heightbar", classes="panel")
+        with Horizontal(id="cards"):
+            yield Static(id="client", classes="card")
+            yield Static(id="bob", classes="card")
+            yield Static(id="mint", classes="card")
+        with VerticalScroll(id="lane"):
+            yield Static(id="lane-body")
+        yield Static(id="heightbar")
         with Horizontal(id="controls"):
             for case in CASES:
                 yield Button(case, id=f"case-{case}")
@@ -579,6 +672,7 @@ class SwapApp(App):
 
     async def on_mount(self):
         self.set_interval(0.05, self.tick)
+        self.query_one("#lane", VerticalScroll).border_title = "messages"
         if self.replay is not None:
             self.show_mode(f"replay {self.replay.stem}")
             if self.speed > 0:
@@ -602,9 +696,6 @@ class SwapApp(App):
                 self.state.add(record)
                 self.show_queued()
                 await self.refresh_panels()
-        self.flow_frame += 1
-        if "active" in self.state.edge_states().values():
-            self.query_one("#flow", Static).update("\n".join(flow_rows(self.state, self.flow_frame)))
         self.show_queued()
         if self.pending_result is not None and not self.queue.queued:
             line, self.pending_result = self.pending_result, None
@@ -618,95 +709,23 @@ class SwapApp(App):
         self.live_worker(case)
 
     async def refresh_panels(self) -> None:
-        self.query_one("#onchain", Static).update(self.onchain_text())
-        self.query_one("#ecash", Static).update(self.ecash_text())
-        self.query_one("#held", Static).update(self.held_text())
-        self.query_one("#detail", Static).update(self.detail_text())
-        self.query_one("#flow", Static).update("\n".join(flow_rows(self.state, self.flow_frame)))
+        self.render_cards()
+        self.query_one("#lane-body", Static).update(lane_text(self.state))
         self.query_one("#heightbar", Static).update("\n".join(heightbar_rows(self.state)))
-        timeline = self.query_one("#timeline", VerticalScroll)
-        await timeline.remove_children()
-        rows = [
-            Static(
-                f"{ICONS[status]} {label}",
-                id=f"step-{step}",
-                classes=f"step {status}",
-            )
-            for step, label, status in self.state.steps()
-        ]
-        if rows:
-            await timeline.mount_all(rows)
+        self.query_one("#lane", VerticalScroll).scroll_end(animate=False)
 
-    def onchain_text(self):
-        return "\n".join(
-            [
-                "[b]on-chain[/b]",
-                fmt_sat(self.state.balance(0)),
-                fmt_delta(self.state.delta(0)),
-            ]
-        )
-
-    def ecash_text(self):
-        return "\n".join(
-            [
-                "[b]ecash[/b]",
-                fmt_sat(self.state.ecash_current()),
-                fmt_delta(self.state.ecash_delta()),
-            ]
-        )
-
-    def held_text(self):
-        held = self.state.find("held")
-        if held is None:
-            return "[b]HELD[/b]\n[dim]waiting for the mint[/dim]"
-        margin = self.state.held_margin()
-        accepted = self.state.find("checks_passed")
-        pending = accepted is None and self.state.phase() not in ("aborted", "failed")
-        color = "yellow" if pending else ("green" if accepted is not None else "red")
-        margin_text = "unknown" if margin is None else f"{margin:+d}"
-        label = " checking" if pending else ""
-        lines = [
-            "[b]HELD[/b]",
-            f"settle_deadline {held.get('settle_deadline')}",
-            f"locktime        {held.get('locktime')}",
-            f"margin          [{color}]{margin_text}{label}[/{color}]",
-        ]
-        if accepted is not None:
-            lines.append(f"[{color}]safe to fund, accepted margin {accepted.get('margin'):+d}[/{color}]")
-        elif self.state.phase() in ("aborted", "failed"):
-            lines.append(f"[{color}]not safe to fund[/{color}]")
-        return "\n".join(lines)
-
-    def detail_text(self):
-        phase = self.state.phase()
-        terminal = self.state.terminal()
-        lines = []
-        settles_by = self.state.settles_by()
-        if settles_by:
-            lines.append(f"[yellow]client offline[/yellow]: the {escape(settles_by)} settles the lockup")
-        watch = self.state.find("watch_started")
-        if watch is not None:
-            lines.append("watcher watches the lockup")
-        if phase == "aborted":
-            lines.append(
-                f"[bold red]aborted[/bold red] at stage {escape(str(terminal.get('stage')))}"
-            )
-            lines.append(f"[red]{escape(str(terminal.get('reason')))}[/red]")
-        elif phase == "failed":
-            lines.append(
-                f"[bold red]failed[/bold red] at stage {escape(str(terminal.get('stage')))}"
-            )
-            lines.append(f"[red]{escape(str(terminal.get('error')))}[/red]")
-        else:
-            settled = self.state.find("settled")
-            if settled is not None:
-                lines.append(f"[green]settled by {escape(str(settled.get('by')))}[/green]")
-            minted = self.state.find("minted")
-            if minted is not None:
-                lines.append(f"[green]minted {fmt_sat(minted.get('amount'))}[/green]")
-            if not lines:
-                lines.append(f"[dim]waiting for the next step ({phase})[/dim]")
-        return "\n".join(lines)
+    def render_cards(self):
+        for panel in card_panels(self.state):
+            card = self.query_one(f"#{panel['id']}", Static)
+            card.border_title = panel["title"]
+            text = "\n".join(panel["lines"])
+            card.set_class(panel["acting"], "acting")
+            if text != self.card_cache.get(panel["id"]):
+                self.card_cache[panel["id"]] = text
+                card.update(text)
+                if self.paced:
+                    card.set_class(True, "flash")
+                    self.set_timer(0.4, lambda widget=card: widget.set_class(False, "flash"))
 
     def show_result(self, line):
         self.query_one("#result", Static).update(f"[b]{escape(line)}[/b]")
@@ -778,6 +797,7 @@ class SwapApp(App):
         self.queue = PacingQueue(dwell=self.pace, step=self.step)
         self.pending_result = None
         self.mode_displayed = None
+        self.card_cache = {}
         path = self.live_events_path(case)
         self.events_path = path
         self.show_mode(f"live {case}: starting scripts/poc-case.sh {case}")
