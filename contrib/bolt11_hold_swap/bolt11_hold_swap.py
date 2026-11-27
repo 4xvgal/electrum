@@ -115,6 +115,19 @@ class EventLog:
             self._stream = None
 
 
+class HeightTicker:
+
+    def __init__(self, events):
+        self.events = events
+        self.last = None
+
+    def seen(self, height):
+        if not self.events.enabled or not isinstance(height, int) or height == self.last:
+            return
+        self.last = height
+        self.events.emit("height", height=height)
+
+
 def check_swap_conditions(
     *,
     settle_deadline,
@@ -506,7 +519,7 @@ def wait_for_held(*, cli, quote_id, log, timeout, interval):
         time.sleep(interval)
 
 
-def try_settle(*, cli, quote_id, preimage, log, chain, settle_deadline):
+def try_settle(*, cli, quote_id, preimage, log, chain, settle_deadline, heights=None):
     try:
         status = cli.settle(quote_id, preimage)
         if status.get("hold_state") == "SETTLED":
@@ -514,23 +527,27 @@ def try_settle(*, cli, quote_id, preimage, log, chain, settle_deadline):
         error = f"mint quote {quote_id} is {status.get('hold_state')}, not SETTLED"
     except SwapAbort as e:
         error = str(e)
-    if settle_deadline is not None and chain.height() <= settle_deadline:
+    height = chain.height()
+    if heights is not None:
+        heights.seen(height)
+    if settle_deadline is not None and height <= settle_deadline:
         log(f"settling mint quote {quote_id} failed ({error}), retrying")
         return None
     raise SwapAbort(error)
 
 
-def settle_mint_quote(*, cli, quote_id, preimage, log, chain, settle_deadline, interval):
+def settle_mint_quote(*, cli, quote_id, preimage, log, chain, settle_deadline, interval, heights=None):
     while True:
         settled = try_settle(
             cli=cli, quote_id=quote_id, preimage=preimage, log=log,
-            chain=chain, settle_deadline=settle_deadline)
+            chain=chain, settle_deadline=settle_deadline, heights=heights)
         if settled is not None:
             return settled
         time.sleep(interval)
 
 
-def wait_for_claim(*, chain, swap, funding_txid, funding_vout, log, timeout, interval, recovery_file):
+def wait_for_claim(*, chain, swap, funding_txid, funding_vout, log, timeout, interval, recovery_file,
+                   heights=None):
     deadline = time.time() + timeout
     while True:
         for tx in chain.spending_txs(
@@ -541,6 +558,8 @@ def wait_for_claim(*, chain, swap, funding_txid, funding_vout, log, timeout, int
             except SwapAbort:
                 continue
         height = chain.height()
+        if heights is not None:
+            heights.seen(height)
         if height >= swap.locktime:
             return None, None
         if time.time() > deadline:
@@ -579,6 +598,7 @@ def run_swap(
     mint_info=None,
 ):
     events = events or EventLog()
+    heights = HeightTicker(events)
     summary = {}
     stage = "mint_info"
     funded = False
@@ -730,7 +750,8 @@ def run_swap(
         claim_tx, preimage = wait_for_claim(
             chain=chain, swap=swap, funding_txid=funding_txid,
             funding_vout=recovery["funding_vout"], log=log,
-            timeout=claim_timeout, interval=poll_interval, recovery_file=recovery_file)
+            timeout=claim_timeout, interval=poll_interval, recovery_file=recovery_file,
+            heights=heights)
         if claim_tx is None:
             stage = "refund"
             refund_tx = chain.build_refund_tx(swap=swap, recovery=recovery)
@@ -754,7 +775,8 @@ def run_swap(
         stage = "settle"
         settle_mint_quote(
             cli=cli, quote_id=quote_id, preimage=preimage, log=log,
-            chain=chain, settle_deadline=settle_deadline, interval=poll_interval)
+            chain=chain, settle_deadline=settle_deadline, interval=poll_interval,
+            heights=heights)
         events.emit("settled", by="client", quote=quote_id)
         stage = "mint"
         minted = cli.mint(quote_id)

@@ -36,6 +36,7 @@ volatile value (txids, hashes, heights).
 | `claimed` | `claim_txid`, `preimage` |
 | `settled` | `by` (`client`), `quote` |
 | `minted` | `amount` |
+| `height` | `height`; the tip seen by a chain poll, appended only when it changes |
 | `refunded` | `refund_txid`, `locktime` |
 | `aborted` | `stage`, `reason`; the swap stopped before the funding broadcast |
 | `failed` | `stage`, `error`; the swap stopped after the funding broadcast |
@@ -72,8 +73,14 @@ client no longer sees when it is offline:
 | --- | --- |
 | `watch_started` | `file`, `payment_hash`, `quote`, `lockup_address`, `locktime`, `settle_deadline` |
 | `claimed` | `claim_txid`, `preimage` |
+| `height` | `height`; the tip seen by a chain poll, appended only when it changes |
 | `settled` | `by` (`watcher`), `quote` |
 | `failed` | `quote`, `stage` (`claim` or `settle`), `error` |
+
+`height` is best-effort and only written with `--events`: the client pollers
+(`claim`, `settle`) and the watcher append it when the tip moved. `follow` does
+not poll the chain, so it never emits one. Consumers that need a height without
+it can fall back to `held.height`, `held.locktime` or `held.settle_deadline`.
 
 ## Recorded fixtures
 

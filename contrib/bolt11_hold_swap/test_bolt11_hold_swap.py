@@ -646,6 +646,18 @@ class EventLogTests(unittest.TestCase):
         self.assertTrue(events.recorded("settled"))
         self.assertFalse(events.recorded("minted"))
 
+    def test_records_the_tip_only_when_it_changes(self):
+        heights = swap_script.HeightTicker(self.log())
+        heights.seen(HEIGHT)
+        heights.seen(HEIGHT)
+        heights.seen(HEIGHT + 1)
+        heights.seen("not a height")
+        heights.seen(None)
+        self.assertEqual(
+            [{"height": HEIGHT}, {"height": HEIGHT + 1}],
+            [pick(event, "height") for event in read_events(self.path)])
+        self.assertFalse(swap_script.HeightTicker(swap_script.EventLog()).events.enabled)
+
     def test_writes_to_stderr_for_a_dash(self):
         stderr = io.StringIO()
         with redirect_stderr(stderr):
@@ -758,7 +770,7 @@ class SwapEventTests(unittest.TestCase):
         self.assertIn("wall-clock", summary["error"])
         self.assertEqual(
             ["started", "balances", "swap_requested", "quote_created", "held", "checks_passed",
-             "funded", "failed", "balances"],
+             "funded", "height", "failed", "balances"],
             event_names(self.recorded()))
         self.assertEqual("claim", self.event("failed")["stage"])
         self.assertIn("wall-clock", self.event("failed")["error"])
@@ -780,7 +792,7 @@ class SwapEventTests(unittest.TestCase):
         self.assertEqual(REFUND_TXID, self.event("refunded")["refund_txid"])
         self.assertEqual(
             ["started", "balances", "swap_requested", "quote_created", "held", "checks_passed",
-             "funded", "refunded", "balances"],
+             "funded", "height", "refunded", "balances"],
             event_names(self.recorded()))
 
 
@@ -823,10 +835,10 @@ class WatcherEventTests(unittest.TestCase):
             cli_factory=lambda watch: MockCli(), log=lambda message: None, interval=0,
             events=self.events)
         self.assertEqual(["failed"], [result["status"] for result in results])
-        self.assertEqual(["watch_started", "failed"], event_names(self.recorded()))
-        self.assertIn("settle_deadline", self.recorded()[1]["error"])
-        self.assertEqual("quote-1", self.recorded()[1]["quote"])
-        self.assertEqual("claim", self.recorded()[1]["stage"])
+        self.assertEqual(["watch_started", "height", "failed"], event_names(self.recorded()))
+        self.assertIn("settle_deadline", self.recorded()[2]["error"])
+        self.assertEqual("quote-1", self.recorded()[2]["quote"])
+        self.assertEqual("claim", self.recorded()[2]["stage"])
 
 
 class FakeQuoteCli:

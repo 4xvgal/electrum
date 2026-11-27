@@ -6,6 +6,7 @@ import os
 import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from rich.markup import escape
@@ -30,6 +31,40 @@ STEP_ORDER = (
     "settled",
     "minted",
 )
+
+QUIET_EVENTS = {"balances", "height"}
+
+EVENT_EDGES = {
+    "held": "htlc",
+    "checks_passed": "htlc",
+    "funded": "lockup",
+    "offline": "claim",
+    "watch_started": "claim",
+    "claimed": "claim",
+    "settled": "settle",
+    "minted": "ecash",
+}
+
+DASH_FRAMES = ("\u2500\u2500\u25b6", "\u2500\u254c\u25b6", "\u254c\u25b6\u2500", "\u254c\u2500\u25b6")
+
+FLOW_STYLES = {
+    "future": "dim",
+    "done": "green",
+    "active": "bold yellow",
+    "blocked": "bold red",
+    "cancelled": "bold red",
+}
+
+FLOW_ARROWS = {
+    "future": "\u2504\u2504\u25b6",
+    "done": "\u2500\u2500\u25b6",
+    "blocked": "\u2500\u2500\u2717",
+    "cancelled": "\u2500\u2500\u2717",
+}
+
+LOCKED = "\U0001f512"
+UNLOCKED = "\U0001f513"
+BAR_WIDTH = 28
 
 STEP_LABELS = {
     "started": "swap started",
@@ -249,6 +284,87 @@ class SwapState:
         offline = self.find("offline")
         return offline.get("settles_by") if offline else None
 
+    def last_event(self):
+        for record in reversed(self.events):
+            if record.get("event") not in QUIET_EVENTS:
+                return record.get("event")
+        return None
+
+    def cancelled(self):
+        terminal = self.terminal()
+        if terminal is None or terminal.get("event") != "failed":
+            return False
+        return "cancel" in str(terminal.get("error")).lower()
+
+    def edge_states(self):
+        seen = set(self.names)
+        states = {
+            "htlc": "done" if "held" in seen else "future",
+            "lockup": "done" if "funded" in seen else "future",
+            "claim": "done" if "claimed" in seen else "future",
+            "settle": "done" if "settled" in seen else "future",
+            "ecash": "done" if "minted" in seen else "future",
+        }
+        phase = self.phase()
+        if phase == "aborted":
+            states["lockup"] = "blocked"
+        elif self.cancelled():
+            states["htlc"] = "cancelled"
+            states["settle"] = "blocked"
+        elif phase == "failed":
+            states["settle"] = "blocked"
+        if phase == "running":
+            active = EVENT_EDGES.get(self.last_event())
+            if active is not None:
+                states[active] = "active"
+        return states
+
+    def tip_height(self):
+        heights = [
+            record["height"] for record in self.all("height")
+            if isinstance(record.get("height"), int)
+        ]
+        if heights:
+            return heights[-1]
+        held = self.find("held")
+        if held is not None and isinstance(held.get("height"), int):
+            return held["height"]
+        return None
+
+    def settle_margin(self):
+        quote = self.find("quote_created")
+        if quote is not None and isinstance(quote.get("settle_margin"), int):
+            return quote["settle_margin"]
+        accepted = self.find("checks_passed")
+        if accepted is not None and isinstance(accepted.get("margin"), int):
+            return accepted["margin"]
+        return None
+
+    def bar_heights(self):
+        locktime = None
+        deadline = None
+        for record in (self.find("held"), self.find("watch_started")):
+            if record is None:
+                continue
+            if locktime is None and isinstance(record.get("locktime"), int):
+                locktime = record["locktime"]
+            if deadline is None and isinstance(record.get("settle_deadline"), int):
+                deadline = record["settle_deadline"]
+        if locktime is None or deadline is None:
+            return None
+        tip = self.tip_height()
+        held = self.find("held")
+        start = locktime
+        if held is not None and isinstance(held.get("height"), int):
+            start = held["height"]
+        return {
+            "start": start,
+            "locktime": locktime,
+            "settle_deadline": deadline,
+            "tip": locktime if tip is None else tip,
+            "margin": self.settle_margin(),
+        }
+
     def held_margin(self):
         held = self.find("held")
         if not held:
@@ -258,6 +374,130 @@ class SwapState:
         if isinstance(deadline, int) and isinstance(locktime, int):
             return deadline - locktime
         return None
+
+
+class PacingQueue:
+
+    def __init__(self, *, dwell=1.5, step=False, clock=time.monotonic):
+        self.dwell = max(0.0, dwell)
+        self.step = step
+        self.clock = clock
+        self.items = []
+        self.shown_at = None
+        self.paused = False
+
+    @property
+    def queued(self):
+        return len(self.items)
+
+    def push(self, record):
+        if record.get("event") == "height":
+            for index, pending in enumerate(self.items):
+                if pending.get("event") == "height":
+                    self.items[index] = record
+                    return
+        self.items.append(record)
+
+    def toggle(self):
+        self.paused = not self.paused
+        return self.paused
+
+    def due(self):
+        return self.shown_at is None or self.clock() - self.shown_at >= self.dwell
+
+    def next(self):
+        if self.paused or self.step or not self.items or not self.due():
+            return None
+        return self.pop()
+
+    def advance(self):
+        if self.paused or not self.items or not self.due():
+            return None
+        return self.pop()
+
+    def pop(self):
+        self.shown_at = self.clock()
+        return self.items.pop(0)
+
+
+def flow_actor(state, name):
+    if name == "Mint":
+        if "settled" in state.names:
+            return f"Mint {UNLOCKED}"
+        if "held" in state.names:
+            return f"Mint {LOCKED}"
+    if name == "Lockup":
+        if "claimed" in state.names or "refunded" in state.names:
+            return f"Lockup {UNLOCKED}"
+        if "funded" in state.names:
+            return f"Lockup {LOCKED}"
+    return name
+
+
+def flow_rows(state, frame=0):
+    states = state.edge_states()
+    phase = state.phase()
+    seen = set(state.names)
+    cancelled = state.cancelled()
+    started = state.find("started")
+    amount = started.get("amount_sat") if started else None
+    htlc_label = f"HTLC {amount:,}" if isinstance(amount, int) else "HTLC"
+    if not cancelled:
+        htlc_label += " HELD"
+    settled = state.find("settled")
+    actor = str(settled.get("by")) if settled and settled.get("by") else (
+        state.settles_by() or "client")
+    lockup_label = "bob claimed, user lost" if cancelled else "BTC lockup"
+    rows = []
+    for edge, src, label, dst in (
+        ("htlc", "bob", htlc_label, "Mint"),
+        ("lockup", "User", lockup_label, "Lockup"),
+        ("claim", "Lockup", "claim, P revealed", "bob"),
+        ("settle", actor, "settle(P)", "Mint"),
+        ("ecash", "Mint", "ecash", "User"),
+    ):
+        status = states[edge]
+        if cancelled and edge == "lockup":
+            status = "blocked"
+        style = FLOW_STYLES[status]
+        arrow = DASH_FRAMES[frame % len(DASH_FRAMES)] if status == "active" else FLOW_ARROWS[status]
+        note = "  [red]CANCELLED[/red]" if cancelled and edge == "htlc" else ""
+        rows.append(f"[{style}]{src} \u2500\u2500\u2500 {label} {arrow} {flow_actor(state, dst)}[/{style}]{note}")
+    if phase == "running" and "offline" in seen and "settled" not in seen:
+        rows.append(f"[yellow]\u00b7 watching lockup ({escape(str(actor))})[/yellow]")
+    return rows
+
+
+def heightbar_rows(state, width=BAR_WIDTH):
+    bar = state.bar_heights()
+    if bar is None:
+        return ["[b]height[/b]", "[dim]waiting for HELD[/dim]"]
+    low = bar["start"]
+    high = bar["settle_deadline"] + max(10, (bar["settle_deadline"] - low) // 8)
+
+    def position(value):
+        if high <= low:
+            return 0
+        return max(0, min(width - 1, round((value - low) / (high - low) * (width - 1))))
+
+    scale = ["\u2500"] * width
+    scale[position(bar["locktime"])] = "T"
+    scale[position(bar["settle_deadline"])] = "D"
+    now = position(bar["tip"])
+    scale[now] = "\u25b2"
+    safe = bar["settle_deadline"] > bar["locktime"] + (bar["margin"] or 0)
+    color = "green" if safe else "red"
+    crossed = bar["tip"] > bar["settle_deadline"]
+    status = "safe" if safe else "unsafe"
+    if crossed:
+        status += "  [bold red]CANCELLED[/bold red]"
+    margin = "?" if bar["margin"] is None else bar["margin"]
+    return [
+        "".join(scale),
+        f"[b]T[/b] {bar['locktime']}  [b]D[/b] {bar['settle_deadline']}  "
+        f"[{color}]margin {margin}[/{color}]",
+        f"now {bar['tip']}  [{color}]{status}[/{color}]",
+    ]
 
 
 class SwapApp(App):
@@ -273,6 +513,7 @@ class SwapApp(App):
     #middle-column { width: 1fr; }
     #right-column { width: 38; }
     .panel { height: auto; border: round $primary; padding: 0 1; margin: 0 1 1 1; }
+    #flow { height: auto; border: round $primary; padding: 0 1; margin: 0 1 1 1; }
     #timeline { height: 1fr; border: round $primary; padding: 0 1; margin: 0 1 1 1; }
     .step { height: 1; }
     .step.pending { color: $text-disabled; }
@@ -292,10 +533,13 @@ class SwapApp(App):
         Binding("o", "run_case('offline')", "offline"),
         Binding("d", "run_case('held')", "held"),
         Binding("x", "run_case('abort')", "abort"),
+        Binding("space", "advance", "step", priority=True),
+        Binding("p", "pause", "pause"),
         Binding("q", "quit", "quit"),
     ]
 
-    def __init__(self, *, replay=None, follow=None, speed=1.0, runner=None, poc_root=None):
+    def __init__(self, *, replay=None, follow=None, speed=1.0, runner=None, poc_root=None,
+                 pace=1.5, step=False):
         super().__init__()
         self.state = SwapState()
         self.replay = Path(replay) if replay else None
@@ -304,6 +548,14 @@ class SwapApp(App):
         self.runner = runner or PocCaseRunner(poc_root)
         self.case = None
         self.events_path = None
+        self.pace = pace
+        self.step = step
+        self.queue = PacingQueue(dwell=pace, step=step)
+        self.paced = step or pace > 0
+        self.pending_result = None
+        self.mode_text = ""
+        self.mode_displayed = None
+        self.flow_frame = 0
 
     def compose(self) -> ComposeResult:
         yield Static(f"bolt11_hold demo \u2014 {self.SUB_TITLE}", id="title")
@@ -311,11 +563,13 @@ class SwapApp(App):
             with Vertical(id="onchain-column"):
                 yield Static(id="onchain", classes="panel")
             with Vertical(id="middle-column"):
+                yield Static(id="flow")
                 yield VerticalScroll(id="timeline")
                 yield Static(id="detail")
             with Vertical(id="right-column"):
                 yield Static(id="ecash", classes="panel")
                 yield Static(id="held", classes="panel")
+                yield Static(id="heightbar", classes="panel")
         with Horizontal(id="controls"):
             for case in CASES:
                 yield Button(case, id=f"case-{case}")
@@ -324,20 +578,37 @@ class SwapApp(App):
         yield Footer()
 
     async def on_mount(self):
+        self.set_interval(0.05, self.tick)
         if self.replay is not None:
-            self.query_one("#mode", Static).update(f"replay {self.replay.stem}")
+            self.show_mode(f"replay {self.replay.stem}")
             if self.speed > 0:
                 self.replay_worker(self.replay, self.speed)
             else:
-                for record in read_records(self.replay):
-                    self.state.add(record)
+                self.accept(read_records(self.replay))
                 await self.refresh_panels()
         elif self.follow is not None:
-            self.query_one("#mode", Static).update(f"follow {self.follow.stem}")
+            self.show_mode(f"follow {self.follow.stem}")
             self.follow_worker(self.follow)
         else:
-            self.query_one("#mode", Static).update("live: pick a scenario below")
+            self.show_mode("live: pick a scenario below")
         await self.refresh_panels()
+
+    async def tick(self):
+        if not self.is_running:
+            return
+        if self.paced:
+            record = self.queue.next()
+            if record is not None:
+                self.state.add(record)
+                self.show_queued()
+                await self.refresh_panels()
+        self.flow_frame += 1
+        if "active" in self.state.edge_states().values():
+            self.query_one("#flow", Static).update("\n".join(flow_rows(self.state, self.flow_frame)))
+        self.show_queued()
+        if self.pending_result is not None and not self.queue.queued:
+            line, self.pending_result = self.pending_result, None
+            self.show_result(line)
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id and event.button.id.startswith("case-"):
@@ -351,6 +622,8 @@ class SwapApp(App):
         self.query_one("#ecash", Static).update(self.ecash_text())
         self.query_one("#held", Static).update(self.held_text())
         self.query_one("#detail", Static).update(self.detail_text())
+        self.query_one("#flow", Static).update("\n".join(flow_rows(self.state, self.flow_frame)))
+        self.query_one("#heightbar", Static).update("\n".join(heightbar_rows(self.state)))
         timeline = self.query_one("#timeline", VerticalScroll)
         await timeline.remove_children()
         rows = [
@@ -413,7 +686,7 @@ class SwapApp(App):
             lines.append(f"[yellow]client offline[/yellow]: the {escape(settles_by)} settles the lockup")
         watch = self.state.find("watch_started")
         if watch is not None:
-            lines.append(f"watcher watches {escape(Path(str(watch.get('file'))).name)}")
+            lines.append("watcher watches the lockup")
         if phase == "aborted":
             lines.append(
                 f"[bold red]aborted[/bold red] at stage {escape(str(terminal.get('stage')))}"
@@ -439,7 +712,39 @@ class SwapApp(App):
         self.query_one("#result", Static).update(f"[b]{escape(line)}[/b]")
 
     def show_mode(self, text):
-        self.query_one("#mode", Static).update(escape(text))
+        self.mode_text = text
+        self.show_queued()
+
+    def show_queued(self):
+        text = self.mode_text
+        if self.queue.queued:
+            text = f"{text} \u00b7 {self.queue.queued} queued"
+        if self.queue.paused:
+            text = f"{text} \u00b7 paused"
+        if text != self.mode_displayed:
+            self.mode_displayed = text
+            self.query_one("#mode", Static).update(escape(text))
+
+    def accept(self, records):
+        for record in records:
+            if not isinstance(record, dict) or "event" not in record:
+                continue
+            if self.paced:
+                self.queue.push(record)
+            else:
+                self.state.add(record)
+
+    async def action_advance(self):
+        record = self.queue.advance()
+        if record is None:
+            return
+        self.state.add(record)
+        await self.refresh_panels()
+        self.show_queued()
+
+    def action_pause(self):
+        self.queue.toggle()
+        self.show_queued()
 
     def live_events_path(self, case):
         state = Path(os.environ.get("POC_STACK_STATE", "/tmp/poc-stack")) / "run"
@@ -457,8 +762,9 @@ class SwapApp(App):
                     await asyncio.sleep(delay)
             if isinstance(ts, (int, float)):
                 last = ts
-            self.state.add(record)
-            await self.refresh_panels()
+            self.accept([record])
+            if not self.paced:
+                await self.refresh_panels()
             await asyncio.sleep(0)
 
     @work(exclusive=True, group="stream")
@@ -469,6 +775,9 @@ class SwapApp(App):
     async def live_worker(self, case):
         self.case = case
         self.state = SwapState()
+        self.queue = PacingQueue(dwell=self.pace, step=self.step)
+        self.pending_result = None
+        self.mode_displayed = None
         path = self.live_events_path(case)
         self.events_path = path
         self.show_mode(f"live {case}: starting scripts/poc-case.sh {case}")
@@ -494,18 +803,20 @@ class SwapApp(App):
         while True:
             records = tail.records()
             if records:
-                for record in records:
-                    self.state.add(record)
-                await self.refresh_panels()
+                self.accept(records)
+                if not self.paced:
+                    await self.refresh_panels()
             if log_path is not None:
                 result = read_result(log_path)
                 if result:
-                    records = tail.records()
-                    if records:
-                        for record in records:
-                            self.state.add(record)
+                    self.accept(tail.records())
+                    if not self.paced:
                         await self.refresh_panels()
-                    self.show_result(result)
+                        self.show_result(result)
+                        return
+                    self.pending_result = result
+                    while self.pending_result is not None:
+                        await asyncio.sleep(0.05)
                     return
             if timeout is not None and loop.time() - start > timeout:
                 self.show_result(f"no RESULT for {path.name} after {timeout}s")
@@ -580,14 +891,21 @@ def main(argv=None):
     source.add_argument("--replay", help="replay a recorded events JSONL file")
     source.add_argument("--follow", help="follow an events JSONL file as it is appended")
     parser.add_argument("--speed", type=float, default=1.0, help="replay speed factor, 0 for instant")
+    parser.add_argument(
+        "--pace", type=float, default=1.5, help="seconds each event stays on screen, 0 for no pacing")
+    parser.add_argument("--step", action="store_true", help="advance with space and pause with p")
     parser.add_argument("--poc-root", help="POC root holding scripts/poc-case.sh")
     args = parser.parse_args(argv)
     if args.speed < 0:
         parser.error("--speed must not be negative")
+    if args.pace < 0:
+        parser.error("--pace must not be negative")
     app = SwapApp(
         replay=args.replay,
         follow=args.follow,
         speed=args.speed,
+        pace=args.pace,
+        step=args.step,
         poc_root=args.poc_root,
     )
     app.run()

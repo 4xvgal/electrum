@@ -20,6 +20,7 @@ from bolt11_hold_swap import (
     DEFAULT_CLTV,
     CashuCli,
     EventLog,
+    HeightTicker,
     SwapAbort,
     add_common_arguments,
     load_watch_file,
@@ -37,6 +38,7 @@ class Watch:
         self.cli = cli
         self.log = log
         self.events = events or EventLog()
+        self.heights = HeightTicker(self.events)
         self.payment_hash = bytes.fromhex(watch["payment_hash"])
         self.quote = watch["quote"]
         self.settle_deadline = watch.get("settle_deadline")
@@ -77,7 +79,7 @@ class Watch:
         try:
             settled = try_settle(
                 cli=self.cli, quote_id=self.quote, preimage=self.preimage, log=self.log,
-                chain=self.chain, settle_deadline=self.settle_deadline)
+                chain=self.chain, settle_deadline=self.settle_deadline, heights=self.heights)
         except SwapAbort as e:
             raise SwapAbort(str(e), details=self.claimed(), stage="settle") from e
         if settled is None:
@@ -105,6 +107,7 @@ class Watch:
                 self.events.emit("settled", by="watcher", quote=self.quote)
             return settled
         height = self.chain.height()
+        self.heights.seen(height)
         if self.settle_deadline is not None and height > self.settle_deadline:
             raise SwapAbort(
                 f"settle_deadline {self.settle_deadline} passed at height {height} "
