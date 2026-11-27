@@ -1,0 +1,10 @@
+{"ts": 1795812285.322, "event": "started", "amount_sat": 400000, "auto_settle": false, "exit_after_broadcast": true}
+{"ts": 1795812285.362, "event": "balances", "onchain_sat": 5000000, "ecash_sat": 0}
+{"ts": 1795812285.374, "event": "swap_requested", "payment_hash": "0a6776ad3f7aa96c3f93390dcfa9bb1111bd13b88872bc51902b61e699859d88", "locktime": 925, "lockup_address": "bcrt1q5e6su9pr363lfgcw74t6quh74ylmkav2fw8yjray3ug70wflcgsqsp47pz", "onchain_amount_sat": 424500, "server_fee_sat": 24500}
+{"ts": 1795812285.458, "event": "quote_created", "quote": "01a21ec0-dbd4-716e-b582-bd76c4f53227", "settle_margin": 300}
+{"ts": 1795812285.625, "event": "held", "settle_deadline": 987, "locktime": 925, "height": 855}
+{"ts": 1795812285.625, "event": "checks_passed", "margin": 62}
+{"ts": 1795812285.654, "event": "funded", "funding_txid": "00a10865fcdeef1c1e585092703cfae03b082fbc86fe1d4de7a5d496f98909a0", "funding_vout": 0, "onchain_sat": 424500}
+{"ts": 1795812285.654, "event": "offline", "settles_by": "watcher"}
+{"ts": 1795812285.658, "event": "balances", "onchain_sat": 4552500, "ecash_sat": 0}
+{"ts": 1795812307.509, "event": "failed", "stage": "settle", "error": "mint quote 01a21ec0-dbd4-716e-b582-bd76c4f53227 was cancelled, so it never settled"}

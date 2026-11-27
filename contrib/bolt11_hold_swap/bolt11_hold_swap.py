@@ -54,13 +54,65 @@ WATCH_FIELDS = (
     "locktime",
 )
 CLI_TIMEOUT_SECONDS = 120
+FOLLOW_BY_CHOICES = ("client", "watcher", "mint")
 
 
 class SwapAbort(Exception):
 
-    def __init__(self, message, *, details=None):
+    def __init__(self, message, *, details=None, stage=None):
         super().__init__(message)
         self.details = details or {}
+        self.stage = stage
+
+
+class EventLog:
+
+    def __init__(self, path=None, *, clock=time.time):
+        self.clock = clock
+        self.path = None if not path or path == "-" else Path(path)
+        self._stream = sys.stderr if path == "-" else None
+        if self.path is not None:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self._stream = self.path.open("a", encoding="utf-8")
+
+    @property
+    def enabled(self):
+        return self._stream is not None
+
+    def emit(self, event, **fields):
+        if self._stream is None:
+            return
+        try:
+            line = {"ts": round(self.clock(), 3), "event": event, **fields}
+            self._stream.write(json.dumps(line) + "\n")
+            self._stream.flush()
+        except Exception:
+            pass
+
+    def recorded(self, event, **fields):
+        if self.path is None:
+            return False
+        try:
+            lines = self.path.read_text(encoding="utf-8").splitlines()
+        except (OSError, ValueError):
+            return False
+        for line in lines:
+            if not line.strip():
+                continue
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(record, dict) or record.get("event") != event:
+                continue
+            if all(record.get(name) == value for name, value in fields.items()):
+                return True
+        return False
+
+    def close(self):
+        if self._stream is not None and self._stream is not sys.stderr:
+            self._stream.close()
+            self._stream = None
 
 
 def check_swap_conditions(
@@ -99,24 +151,44 @@ def check_swap_costs(*, incoming_sat, outgoing_sat):
         raise SwapAbort(f"total swap costs are insane: {costs_ratio=}, {costs_abs=} sat")
 
 
-def mint_advertises_auto_settle(mint_info):
+def mint_method_options(mint_info):
     if not isinstance(mint_info, dict):
-        return False
+        return None
     nuts = mint_info.get("nuts")
-    if not isinstance(nuts, dict):
-        return False
-    settings = nuts.get("4")
-    if not isinstance(settings, dict):
-        return False
-    methods = settings.get("methods")
+    settings = nuts.get("4") if isinstance(nuts, dict) else None
+    methods = settings.get("methods") if isinstance(settings, dict) else None
     if not isinstance(methods, list):
-        return False
+        return None
     for method in methods:
         if not isinstance(method, dict) or method.get("method") != MINT_METHOD:
             continue
         options = method.get("options")
-        return isinstance(options, dict) and options.get(MINT_AUTO_SETTLE_OPTION) is True
-    return False
+        return options if isinstance(options, dict) else None
+    return None
+
+
+def mint_advertises_auto_settle(mint_info):
+    options = mint_method_options(mint_info)
+    return options is not None and options.get(MINT_AUTO_SETTLE_OPTION) is True
+
+
+def mint_settle_margin(mint_info):
+    options = mint_method_options(mint_info)
+    margin = options.get("settle_margin_blocks") if options else None
+    return margin if isinstance(margin, int) and not isinstance(margin, bool) else None
+
+
+def read_balances(*, chain, cli):
+    balances = {"onchain_sat": None, "ecash_sat": None}
+    try:
+        balances["onchain_sat"] = chain.balance_sat()
+    except Exception:
+        pass
+    try:
+        balances["ecash_sat"] = cli.balance()
+    except Exception:
+        pass
+    return balances
 
 
 def require_mint_auto_settle(mint_info):
@@ -315,6 +387,9 @@ class CashuCli:
     def status(self, quote_id):
         return self._run("status", quote_id)
 
+    def balance(self):
+        return self._run("balance", self.mint_url).get("amount")
+
     def settle(self, quote_id, preimage):
         return self._run("settle", quote_id, preimage.hex())
 
@@ -334,6 +409,10 @@ class ElectrumChain:
 
     def height(self):
         return self.network.get_local_height()
+
+    def balance_sat(self):
+        confirmed, unconfirmed, _ = self.wallet.get_balance()
+        return confirmed + unconfirmed
 
     def tip_is_stale(self):
         return self.network.blockchain().is_tip_stale()
@@ -375,6 +454,8 @@ class ElectrumChain:
 
     def broadcast(self, tx):
         self.network.run_from_another_thread(self.network.broadcast_transaction(tx))
+        if self.wallet is not None and self.wallet.adb.add_transaction(tx):
+            self.wallet.save_db()
 
     def build_refund_tx(self, *, swap, recovery):
         funding_txid = recovery["funding_txid"]
@@ -489,6 +570,7 @@ def run_swap(
     log,
     recovery_dir,
     mint_url,
+    events=None,
     hold_timeout=600,
     claim_timeout=3600,
     poll_interval=5,
@@ -496,7 +578,15 @@ def run_swap(
     mint_auto_settle=False,
     mint_info=None,
 ):
+    events = events or EventLog()
     summary = {}
+    stage = "mint_info"
+    funded = False
+    events.emit(
+        "started", amount_sat=amount_sat, auto_settle=mint_auto_settle,
+        exit_after_broadcast=exit_after_broadcast)
+    if events.enabled:
+        events.emit("balances", **read_balances(chain=chain, cli=cli))
     try:
         if mint_auto_settle:
             require_mint_auto_settle(mint_info)
@@ -504,9 +594,11 @@ def run_swap(
         refund_privkey = crandom.get_rand_bytes(32)
         refund_pubkey = ECPrivkey(refund_privkey).get_public_key_bytes(compressed=True)
 
+        stage = "fee_estimate"
         log("requesting the swapserver fee estimate")
         expected_amount = expected_onchain_amount(amount_sat=amount_sat, pairs=server.send("getpairs", None))
 
+        stage = "swap_request"
         log("requesting the payment hash and the lockup details from the swapserver")
         response = server.send(
             "createnormalswap",
@@ -524,6 +616,14 @@ def run_swap(
         summary["payment_hash"] = payment_hash.hex()
         summary["locktime"] = locktime
         summary["onchain_amount_sat"] = onchain_amount_sat
+        events.emit(
+            "swap_requested",
+            payment_hash=payment_hash.hex(),
+            locktime=locktime,
+            lockup_address=lockup_address,
+            onchain_amount_sat=onchain_amount_sat,
+            server_fee_sat=onchain_amount_sat - amount_sat,
+        )
 
         try:
             _check_swap_scriptcode(
@@ -554,6 +654,7 @@ def run_swap(
             payment_hash, amount_sat, lockup_script=redeem_script if mint_auto_settle else None)
         quote_id = quote["quote"]
         summary["quote"] = quote_id
+        events.emit("quote_created", quote=quote_id, settle_margin=mint_settle_margin(mint_info))
         if mint_auto_settle:
             log(f"created mint quote {quote_id} for {amount_sat} sat with the lockup script, "
                 "so the mint settles it from the onchain claim")
@@ -561,20 +662,26 @@ def run_swap(
             log(f"created mint quote {quote_id} for {amount_sat} sat, sending the invoice to the swapserver")
         server.send("addswapinvoice", {"invoice": quote["bolt11"], "refundPublicKey": refund_pubkey.hex()})
 
+        stage = "held"
         status = wait_for_held(cli=cli, quote_id=quote_id, log=log, timeout=hold_timeout, interval=poll_interval)
         settle_deadline = status.get("settle_deadline")
         summary["settle_deadline"] = settle_deadline
         current_height = chain.height()
+        events.emit(
+            "held", settle_deadline=settle_deadline, locktime=locktime, height=current_height)
+        stage = "checks"
         check_swap_conditions(
             settle_deadline=settle_deadline,
             locktime=locktime,
             current_height=current_height,
             tip_is_stale=chain.tip_is_stale(),
         )
+        events.emit("checks_passed", margin=settle_deadline - locktime)
         log(
             f"swap conditions ok: settle_deadline {settle_deadline}, onchain locktime {locktime}, "
             f"height {current_height}, funding {onchain_amount_sat} sat")
 
+        stage = "funding"
         funding_tx = chain.make_funding_tx(lockup_address=lockup_address, amount_sat=onchain_amount_sat)
         funding_txid = funding_tx.txid()
         recovery = {
@@ -599,11 +706,16 @@ def run_swap(
         summary["watch_file"] = str(watch_file_path)
         summary["funding_txid"] = funding_txid
         swap.funding_txid = funding_txid
+        funded = True
         chain.broadcast(funding_tx)
+        events.emit(
+            "funded", funding_txid=funding_txid, funding_vout=recovery["funding_vout"],
+            onchain_sat=onchain_amount_sat)
         log(f"broadcast funding tx {funding_txid}, refund material in {recovery_file}")
 
         if exit_after_broadcast:
             summary["status"] = "funded"
+            events.emit("offline", settles_by="mint" if mint_auto_settle else "watcher")
             if mint_auto_settle:
                 log(
                     f"exiting after the funding broadcast; the mint settles mint quote {quote_id} "
@@ -614,11 +726,13 @@ def run_swap(
                     "bolt11_hold_watcher.py, then mint it with the cashu cli")
             return summary
 
+        stage = "claim"
         claim_tx, preimage = wait_for_claim(
             chain=chain, swap=swap, funding_txid=funding_txid,
             funding_vout=recovery["funding_vout"], log=log,
             timeout=claim_timeout, interval=poll_interval, recovery_file=recovery_file)
         if claim_tx is None:
+            stage = "refund"
             refund_tx = chain.build_refund_tx(swap=swap, recovery=recovery)
             if refund_tx is None or not refund_tx.is_complete():
                 raise SwapAbort("could not sign the refund tx")
@@ -626,6 +740,7 @@ def run_swap(
             summary["refund_txid"] = refund_tx.txid()
             log(f"no claim by locktime {locktime}, broadcasting refund tx {refund_tx.txid()}")
             chain.broadcast(refund_tx)
+            events.emit("refunded", refund_txid=refund_tx.txid(), locktime=locktime)
             return summary
 
         swap.spending_txid = claim_tx.txid()
@@ -633,19 +748,32 @@ def run_swap(
         summary["status"] = "swapped"
         summary["claim_txid"] = swap.spending_txid
         summary["preimage"] = preimage.hex()
+        events.emit("claimed", claim_txid=swap.spending_txid, preimage=preimage.hex())
         log(f"claim tx {swap.spending_txid} reveals preimage {preimage.hex()}, settling the mint quote")
 
+        stage = "settle"
         settle_mint_quote(
             cli=cli, quote_id=quote_id, preimage=preimage, log=log,
             chain=chain, settle_deadline=settle_deadline, interval=poll_interval)
+        events.emit("settled", by="client", quote=quote_id)
+        stage = "mint"
         minted = cli.mint(quote_id)
         summary["ecash_amount_sat"] = minted.get("amount")
+        events.emit("minted", amount=minted.get("amount"))
         return summary
     except Exception as e:
+        if funded:
+            events.emit("failed", stage=stage, error=str(e))
+        else:
+            events.emit("aborted", stage=stage, reason=str(e))
         raise SwapAbort(str(e), details=summary) from e
+    finally:
+        if events.enabled:
+            events.emit("balances", **read_balances(chain=chain, cli=cli))
 
 
-def run_refund(*, recovery, chain, cli, log, interval):
+def run_refund(*, recovery, chain, cli, log, interval, events=None):
+    events = events or EventLog()
     payment_hash = bytes.fromhex(recovery["payment_hash"])
     swap = make_swap(
         payment_hash=payment_hash,
@@ -668,16 +796,22 @@ def run_refund(*, recovery, chain, cli, log, interval):
             continue
         summary["claim_txid"] = tx.txid()
         summary["preimage"] = preimage.hex()
+        events.emit("claimed", claim_txid=tx.txid(), preimage=preimage.hex())
         log(f"the lockup output was claimed by {tx.txid()}, settling mint quote {recovery['quote']}")
         settle_mint_quote(
             cli=cli, quote_id=recovery["quote"], preimage=preimage, log=log,
             chain=chain, settle_deadline=recovery.get("settle_deadline"), interval=interval)
+        events.emit("settled", by="client", quote=recovery["quote"])
         summary["status"] = "claimed"
         summary["ecash_amount_sat"] = cli.mint(recovery["quote"]).get("amount")
+        events.emit("minted", amount=summary["ecash_amount_sat"])
         return summary
     if spenders:
         summary["status"] = "spent"
         summary["spent_by"] = [tx.txid() for tx in spenders]
+        events.emit(
+            "failed", stage="claim",
+            error=f"the lockup was spent without revealing the preimage: {summary['spent_by']}")
         log(f"the lockup output was already spent without revealing the preimage: {summary['spent_by']}")
         return summary
     current_height = chain.height()
@@ -693,10 +827,43 @@ def run_refund(*, recovery, chain, cli, log, interval):
     summary["height"] = current_height
     log(f"broadcasting refund tx {refund_tx.txid()} for swap {payment_hash.hex()}")
     chain.broadcast(refund_tx)
+    events.emit("refunded", refund_txid=refund_tx.txid(), locktime=swap.locktime)
     return summary
 
 
+def run_follow(*, cli, quote_id, by, mint_tokens, log, events, timeout, interval):
+    deadline = time.time() + timeout
+    while True:
+        status = cli.status(quote_id)
+        hold_state = status.get("hold_state")
+        if hold_state == "SETTLED":
+            break
+        if hold_state == "CANCELLED":
+            raise SwapAbort(f"mint quote {quote_id} was cancelled, so it never settled")
+        if time.time() > deadline:
+            raise SwapAbort(f"mint quote {quote_id} stayed {hold_state} for {timeout} s")
+        log(f"mint quote {quote_id} hold_state is {hold_state}")
+        time.sleep(interval)
+    summary = {"quote": quote_id, "hold_state": hold_state, "amount_paid": status.get("amount_paid")}
+    if not events.recorded("settled", quote=quote_id):
+        events.emit("settled", by=by, quote=quote_id)
+    if mint_tokens:
+        try:
+            summary["amount"] = cli.mint(quote_id).get("amount")
+        except Exception as e:
+            raise SwapAbort(str(e), stage="mint") from e
+        events.emit("minted", amount=summary["amount"])
+    return summary
+
+
+def add_events_arguments(parser):
+    parser.add_argument(
+        "--events",
+        help="append JSONL progress events to this path ('-' for stderr), off by default")
+
+
 def add_common_arguments(parser):
+    add_events_arguments(parser)
     parser.add_argument("--electrum-path", help="electrum datadir (default: the electrum default)")
     parser.add_argument("--wallet", help="onchain wallet path (default: the datadir default wallet)")
     parser.add_argument("--password", default=None, help="wallet password")
@@ -745,6 +912,17 @@ def parse_args(argv):
         "export-watch", help="derive a key-less watch file from a recovery file")
     export.add_argument("--recovery", required=True, help="recovery json file written by the swap command")
     export.add_argument("--out", help=f"output path (default: the recovery file path with {WATCH_SUFFIX})")
+    follow = commands.add_parser(
+        "follow", help="poll a mint quote and record the settled and minted events")
+    follow.add_argument("--quote", required=True, help="mint quote id to follow")
+    follow.add_argument("--by", choices=FOLLOW_BY_CHOICES, default="mint", help="who settles the quote")
+    follow.add_argument(
+        "--mint-tokens", action="store_true",
+        help="mint the ecash of the settled quote and record a minted event")
+    follow.add_argument("--timeout", type=float, default=600, help="seconds to wait for the quote to settle")
+    follow.add_argument("--poll-interval", type=float, default=5, help="seconds between polls")
+    add_events_arguments(follow)
+    add_cashu_arguments(follow)
     return parser.parse_args(argv)
 
 
@@ -799,6 +977,29 @@ def export_watch(args, log):
     return 0
 
 
+def follow(args, log, events):
+    try:
+        summary = run_follow(
+            cli=CashuCli(path=args.cli, mint_url=args.mint, cltv=args.cltv),
+            quote_id=args.quote,
+            by=args.by,
+            mint_tokens=args.mint_tokens,
+            log=log,
+            events=events,
+            timeout=args.timeout,
+            interval=args.poll_interval,
+        )
+    except Exception as e:
+        events.emit("failed", stage=getattr(e, "stage", None) or "settle", error=str(e))
+        print(json.dumps({"status": "failed", "error": str(e)}))
+        print(f"follow failed: {e}", file=sys.stderr)
+        return 1
+    finally:
+        events.close()
+    print(json.dumps(summary))
+    return 0
+
+
 def main(argv=None):
     args = parse_args(argv)
 
@@ -808,19 +1009,32 @@ def main(argv=None):
     if args.command == "export-watch":
         return export_watch(args, log)
 
+    events = EventLog(args.events)
+    if args.command == "follow":
+        return follow(args, log, events)
+
     daemon = None
     loop, stopping_fut, loop_thread = create_and_start_event_loop()
     try:
         daemon, wallet_path, chain = start_daemon(args, log)
         cli = CashuCli(path=args.cli, mint_url=args.mint, cltv=args.cltv)
         if args.command == "refund":
-            summary = run_refund(
-                recovery=load_recovery(args.recovery), chain=chain, cli=cli, log=log,
-                interval=args.poll_interval)
+            try:
+                summary = run_refund(
+                    recovery=load_recovery(args.recovery), chain=chain, cli=cli, log=log,
+                    interval=args.poll_interval, events=events)
+            except Exception as e:
+                events.emit("failed", stage="refund", error=str(e))
+                raise
         else:
             mint_info = None
             if args.mint_auto_settle:
                 mint_info = fetch_mint_info(network=daemon.network, mint_url=cli.mint_url)
+            elif args.events:
+                try:
+                    mint_info = fetch_mint_info(network=daemon.network, mint_url=cli.mint_url)
+                except SwapAbort as e:
+                    log(f"reading the mint info for the settle margin failed, recording none: {e}")
             summary = run_swap(
                 amount_sat=args.amount_sat,
                 server=HttpSwapServer(network=daemon.network, url=args.swapper),
@@ -835,6 +1049,7 @@ def main(argv=None):
                 exit_after_broadcast=args.exit_after_broadcast,
                 mint_auto_settle=args.mint_auto_settle,
                 mint_info=mint_info,
+                events=events,
             )
         print(json.dumps(summary))
     except Exception as e:
@@ -843,6 +1058,7 @@ def main(argv=None):
         print(f"swap failed: {e}", file=sys.stderr)
         return 1
     finally:
+        events.close()
         try:
             if daemon is not None:
                 asyncio.run_coroutine_threadsafe(daemon.stop(), daemon.asyncio_loop).result(timeout=30)

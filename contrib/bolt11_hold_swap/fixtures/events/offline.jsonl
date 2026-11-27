@@ -1,0 +1,13 @@
+{"ts": 1795812255.658, "event": "started", "amount_sat": 400000, "auto_settle": false, "exit_after_broadcast": true}
+{"ts": 1795812255.701, "event": "balances", "onchain_sat": 5000000, "ecash_sat": 0}
+{"ts": 1795812255.713, "event": "swap_requested", "payment_hash": "de6b0a8c299b8719ed6a78e3e907cf93546b485834f4b40888f2b291a7de9520", "locktime": 920, "lockup_address": "bcrt1qvarmdt8nphl8ecew8ku0jf4cfszhhnzsre7djja8eu6ppeykvwmse4pgv6", "onchain_amount_sat": 424500, "server_fee_sat": 24500}
+{"ts": 1795812255.787, "event": "quote_created", "quote": "01a21ec0-67ee-74b4-8057-4e8e03b24eb7", "settle_margin": 22}
+{"ts": 1795812256.005, "event": "held", "settle_deadline": 1260, "locktime": 920, "height": 850}
+{"ts": 1795812256.005, "event": "checks_passed", "margin": 340}
+{"ts": 1795812256.031, "event": "funded", "funding_txid": "ca8f20ef1c1593b1dbf431719d17bfdf0d664308badba13c73f566ef1acc06ff", "funding_vout": 0, "onchain_sat": 424500}
+{"ts": 1795812256.031, "event": "offline", "settles_by": "watcher"}
+{"ts": 1795812256.035, "event": "balances", "onchain_sat": 4552500, "ecash_sat": 0}
+{"ts": 1795812257.835, "event": "watch_started", "file": "/tmp/poc-user/regtest/wallets/bolt11_hold_swaps/de6b0a8c299b8719ed6a78e3e907cf93546b485834f4b40888f2b291a7de9520.watch.json", "payment_hash": "de6b0a8c299b8719ed6a78e3e907cf93546b485834f4b40888f2b291a7de9520", "quote": "01a21ec0-67ee-74b4-8057-4e8e03b24eb7", "lockup_address": "bcrt1qvarmdt8nphl8ecew8ku0jf4cfszhhnzsre7djja8eu6ppeykvwmse4pgv6", "locktime": 920, "settle_deadline": 1260}
+{"ts": 1795812264.86, "event": "claimed", "claim_txid": "94f830d2a31286d326a936fafa97ccd81d41c77c71b666b094eb987c82d8b40c", "preimage": "afe46fba4291a41ee34a9ea4085943cea8a711d09950fd6c8c762c9177514a53"}
+{"ts": 1795812265.127, "event": "settled", "by": "watcher", "quote": "01a21ec0-67ee-74b4-8057-4e8e03b24eb7"}
+{"ts": 1795812265.896, "event": "minted", "amount": 400000}

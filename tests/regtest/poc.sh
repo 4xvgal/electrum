@@ -27,6 +27,9 @@ function wait_until_lnd_invoice_state()
 
 poc_electrum=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 poc_root=$(cd "$poc_electrum/.." && pwd)
+poc_events=${POC_STACK_STATE:-/tmp/poc-stack}/run/events-$$.jsonl
+mkdir -p "$(dirname "$poc_events")"
+: > "$poc_events"
 poc_user_dir=/tmp/poc-user
 poc_user="./run_electrum --regtest -D $poc_user_dir"
 poc_user_wallet=$poc_user_dir/regtest/wallets/default_wallet
@@ -88,6 +91,7 @@ function poc_swap()
         --swapper http://localhost:5455 \
         --mint http://127.0.0.1:3338 \
         --cli $poc_cli \
+        --events $poc_events \
         --electrum-path $poc_user_dir \
         --wallet $poc_user_wallet \
         --poll-interval 1 \
@@ -106,6 +110,71 @@ function poc_swap()
     cat $poc_user_dir/swap.json
 }
 
+function poc_follow()
+{
+    local quote=$1 by=$2 timeout=${3:-120}
+    shift $(( $# < 3 ? $# : 3 ))
+    BOLT11_HOLD_CLI_DIR=$poc_user_dir/cli "$poc_electrum/env/bin/python" \
+        contrib/bolt11_hold_swap/bolt11_hold_swap.py follow \
+        --quote "$quote" \
+        --by "$by" \
+        --mint http://127.0.0.1:3338 \
+        --cli $poc_cli \
+        --events $poc_events \
+        --poll-interval 1 \
+        --timeout "$timeout" \
+        "$@"
+}
+
+function poc_events_names()
+{
+    jq -r '.event' "$poc_events" | paste -sd, -
+}
+
+function poc_events_assert()
+{
+    local expected=$1 actual
+    actual=$(poc_events_names)
+    if [[ $actual != "$expected" ]]; then
+        echo "the event sequence in $poc_events is $actual, not $expected"
+        exit 1
+    fi
+    echo "the event sequence is $actual"
+}
+
+function poc_event_field()
+{
+    jq -r --arg event "$1" --arg field "$2" \
+        'select(.event == $event) | .[$field]' "$poc_events" | paste -sd, -
+}
+
+function poc_events_assert_field()
+{
+    local event=$1 field=$2 expected=$3 actual
+    actual=$(poc_event_field "$event" "$field")
+    if [[ $actual != "$expected" ]]; then
+        echo "the event $event has $field $actual, not $expected"
+        exit 1
+    fi
+}
+
+function poc_events_assert_onchain_spent()
+{
+    local opening closing count
+    count=$(jq -r 'select(.event == "balances") | .onchain_sat' "$poc_events" | wc -l)
+    if ((count != 2)); then
+        echo "the events file holds $count balances events, not 2"
+        exit 1
+    fi
+    opening=$(jq -r 'select(.event == "balances") | .onchain_sat' "$poc_events" | head -1)
+    closing=$(jq -r 'select(.event == "balances") | .onchain_sat' "$poc_events" | tail -1)
+    if ((closing >= opening)); then
+        echo "the closing onchain balance $closing sat did not drop below the opening $opening sat"
+        exit 1
+    fi
+    echo "the closing onchain balance dropped from $opening to $closing sat"
+}
+
 function poc_watcher()
 {
     echo "starting the watcher on the watch directory"
@@ -113,6 +182,7 @@ function poc_watcher()
         contrib/bolt11_hold_swap/bolt11_hold_watcher.py \
         --watch-dir $poc_swaps_dir \
         --cli $poc_cli \
+        --events $poc_events \
         --electrum-path $poc_user_dir \
         --poll-interval 1 \
         > $poc_user_dir/watch.json 2> $poc_user_dir/watch.log &
@@ -212,6 +282,10 @@ summary=$poc_user_dir/swap.json
 jq -e '.status == "swapped"' $summary > /dev/null
 jq -e --argjson amount $poc_swap_amount '.ecash_amount_sat == $amount' $summary > /dev/null
 echo "swap status swapped, ecash amount $(jq -r '.ecash_amount_sat' $summary) sat"
+poc_events_assert started,balances,swap_requested,quote_created,held,checks_passed,funded,claimed,settled,minted,balances
+poc_events_assert_field settled by client
+poc_events_assert_field minted amount $poc_swap_amount
+poc_events_assert_field balances ecash_sat 0,$poc_swap_amount
 quote=$(jq -r '.quote' $summary)
 status=$(poc_quote_status $quote)
 echo "mint quote $quote: $status"
@@ -250,6 +324,9 @@ jq -e '.status == "failed"' $summary > /dev/null
 jq -e '.error | test("settle_deadline")' $summary > /dev/null
 jq -e 'has("funding_txid") | not' $summary > /dev/null
 echo "the swap aborted on the deadline check: $(jq -r '.error' $summary)"
+poc_events_assert started,balances,swap_requested,quote_created,held,aborted,balances
+poc_events_assert_field aborted stage checks
+jq -e 'select(.event == "aborted") | .reason | test("settle_deadline")' $poc_events > /dev/null
 payment_hash=$(jq -r '.payment_hash' $summary)
 if [[ -e $poc_swaps_dir/$payment_hash.json ]]; then
     echo "the funding tx was prepared, the recovery file exists"
@@ -332,9 +409,13 @@ if ! grep -q "the lockup revealed the preimage; settling the held HTLCs payment_
     exit 1
 fi
 echo "the mint settled quote $quote by itself from the lockup: $(grep -m1 "settling the held HTLCs payment_hash=$payment_hash" $processor_log)"
-minted=$(poc_mint $quote)
+minted=$(poc_follow $quote mint 120 --mint-tokens)
 jq -e --argjson amount $poc_swap_amount '.amount == $amount' <<< "$minted" > /dev/null
 echo "the user minted $(jq -r '.amount' <<< "$minted") sat ecash later"
+poc_events_assert started,balances,swap_requested,quote_created,held,checks_passed,funded,offline,balances,settled,minted
+poc_events_assert_field offline settles_by mint
+poc_events_assert_onchain_spent
+poc_events_assert_field settled by mint
 onchain_amount=$(jq -r '.onchain_amount_sat' $summary)
 balance_after=$(poc_user_balance_sat)
 spent=$((balance_before - balance_after))
@@ -401,9 +482,14 @@ poc_wait_for_quote_state $quote SETTLED 60
 status=$(poc_quote_status $quote)
 echo "$status"
 echo "$status" | jq -e --argjson amount $poc_swap_amount '.amount_paid == $amount' > /dev/null
-minted=$(poc_mint $quote)
+minted=$(poc_follow $quote watcher 120 --mint-tokens)
 jq -e --argjson amount $poc_swap_amount '.amount == $amount' <<< "$minted" > /dev/null
 echo "the user minted $(jq -r '.amount' <<< "$minted") sat ecash later"
+poc_events_assert started,balances,swap_requested,quote_created,held,checks_passed,funded,offline,balances,watch_started,claimed,settled,minted
+poc_events_assert_field offline settles_by watcher
+poc_events_assert_onchain_spent
+poc_events_assert_field settled by watcher
+poc_events_assert_field claimed preimage $preimage
 onchain_amount=$(jq -r '.onchain_amount_sat' $summary)
 balance_after=$(poc_user_balance_sat)
 spent=$((balance_before - balance_after))
@@ -465,6 +551,12 @@ poc_wait_for_quote_state $quote CANCELLED 120
 status=$(poc_quote_status $quote)
 echo "$status"
 echo "$status" | jq -e '.hold_state == "CANCELLED"' > /dev/null
+if poc_follow $quote mint 5; then
+    echo "follow reported a settled quote although the mint cancelled it"
+    exit 1
+fi
+poc_events_assert started,balances,swap_requested,quote_created,held,checks_passed,funded,offline,balances,failed
+poc_events_assert_field failed stage settle
 current_height=$($bitcoin_cli getblockcount)
 if ((current_height <= deadline)); then
     echo "height $current_height is not past settle_deadline $deadline"

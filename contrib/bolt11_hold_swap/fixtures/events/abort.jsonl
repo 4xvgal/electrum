@@ -1,0 +1,7 @@
+{"ts": 1795811359.9, "event": "started", "amount_sat": 400000, "auto_settle": false, "exit_after_broadcast": false}
+{"ts": 1795811359.939, "event": "balances", "onchain_sat": 5000000, "ecash_sat": 0}
+{"ts": 1795811359.951, "event": "swap_requested", "payment_hash": "f01a2724e00ad785c19cd380ab6da9ad1a441f539e404900b2322509728cb1c6", "locktime": 843, "lockup_address": "bcrt1qteuhe4wql0xkvu3h3t8uyn6kyvvx9sjwfy2uw3jynwm25u6lwuyswcqyrn", "onchain_amount_sat": 424500, "server_fee_sat": 24500}
+{"ts": 1795811360.023, "event": "quote_created", "quote": "01a21eb2-bcdc-7785-a359-f63005613cb8", "settle_margin": 380}
+{"ts": 1795811360.274, "event": "held", "settle_deadline": 825, "locktime": 843, "height": 773}
+{"ts": 1795811360.274, "event": "aborted", "stage": "checks", "reason": "settle_deadline 825 is not above onchain locktime 843 + margin 22"}
+{"ts": 1795811360.291, "event": "balances", "onchain_sat": 5000000, "ecash_sat": 0}

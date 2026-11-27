@@ -19,6 +19,7 @@ from bolt11_hold_swap import (
     DEFAULT_CLI,
     DEFAULT_CLTV,
     CashuCli,
+    EventLog,
     SwapAbort,
     add_common_arguments,
     load_watch_file,
@@ -31,10 +32,11 @@ from bolt11_hold_swap import (
 
 class Watch:
 
-    def __init__(self, *, watch, chain, cli, log):
+    def __init__(self, *, watch, chain, cli, log, events=None):
         self.chain = chain
         self.cli = cli
         self.log = log
+        self.events = events or EventLog()
         self.payment_hash = bytes.fromhex(watch["payment_hash"])
         self.quote = watch["quote"]
         self.settle_deadline = watch.get("settle_deadline")
@@ -77,7 +79,7 @@ class Watch:
                 cli=self.cli, quote_id=self.quote, preimage=self.preimage, log=self.log,
                 chain=self.chain, settle_deadline=self.settle_deadline)
         except SwapAbort as e:
-            raise SwapAbort(str(e), details=self.claimed()) from e
+            raise SwapAbort(str(e), details=self.claimed(), stage="settle") from e
         if settled is None:
             return None
         return {**self.claimed(), "status": "settled"}
@@ -92,33 +94,42 @@ class Watch:
                     continue
                 self.preimage = preimage
                 self.claim_txid = tx.txid()
+                self.events.emit("claimed", claim_txid=self.claim_txid, preimage=preimage.hex())
                 self.log(
                     f"claim tx {self.claim_txid} reveals preimage {preimage.hex()}, "
                     f"settling mint quote {self.quote}")
                 break
         if self.preimage is not None:
-            return self.settle()
+            settled = self.settle()
+            if settled is not None:
+                self.events.emit("settled", by="watcher", quote=self.quote)
+            return settled
         height = self.chain.height()
         if self.settle_deadline is not None and height > self.settle_deadline:
             raise SwapAbort(
                 f"settle_deadline {self.settle_deadline} passed at height {height} "
-                f"before the lockup claim revealed the preimage", details=self.claimed())
+                f"before the lockup claim revealed the preimage",
+                details=self.claimed(), stage="claim")
         if spenders and height >= self.swap.locktime:
             raise SwapAbort(
                 f"the lockup was spent at height {height} without revealing the preimage, "
-                f"so mint quote {self.quote} can no longer be settled", details=self.claimed())
+                f"so mint quote {self.quote} can no longer be settled",
+                details=self.claimed(), stage="claim")
         self.log(
             f"watching the lockup of mint quote {self.quote}, height {height}, "
             f"settle_deadline {self.settle_deadline}")
         return None
 
 
-def load_watch(path, *, chain, cli_factory, log):
+def load_watch(path, *, chain, cli_factory, log, events):
     watch = load_watch_file(path)
-    return Watch(watch=watch, chain=chain, cli=cli_factory(watch), log=log)
+    watching = Watch(watch=watch, chain=chain, cli=cli_factory(watch), log=log, events=events)
+    events.emit("watch_started", file=str(path), **watching.summary)
+    return watching
 
 
-def poll_all(*, sources, chain, cli_factory, log, interval):
+def poll_all(*, sources, chain, cli_factory, log, interval, events=None):
+    events = events or EventLog()
     pending = {}
     finished = set()
     results = []
@@ -131,7 +142,8 @@ def poll_all(*, sources, chain, cli_factory, log, interval):
             return results
         for path in new:
             try:
-                pending[path] = load_watch(path, chain=chain, cli_factory=cli_factory, log=log)
+                pending[path] = load_watch(
+                    path, chain=chain, cli_factory=cli_factory, log=log, events=events)
             except Exception as e:
                 finished.add(path)
                 results.append({"file": str(path), "status": "failed", "error": str(e)})
@@ -141,11 +153,15 @@ def poll_all(*, sources, chain, cli_factory, log, interval):
                 result = watch.poll()
             except SwapAbort as e:
                 result = {**e.details, "status": "failed", "error": str(e)}
+                events.emit(
+                    "failed", quote=watch.quote, stage=getattr(e, "stage", None) or "claim",
+                    error=str(e))
             except Exception as e:
                 if not watch.expired():
                     log(f"polling {path} failed ({e!r}), retrying")
                     continue
                 result = {**watch.claimed(), "status": "failed", "error": str(e)}
+                events.emit("failed", quote=watch.quote, stage="claim", error=str(e))
             if result is None:
                 continue
             del pending[path]
@@ -177,6 +193,7 @@ def main(argv=None):
         print(message, file=sys.stderr, flush=True)
 
     daemon = None
+    events = EventLog(args.events)
     loop, stopping_fut, loop_thread = create_and_start_event_loop()
     try:
         if args.watch_dir and not Path(args.watch_dir).is_dir():
@@ -189,6 +206,7 @@ def main(argv=None):
                 path=args.cli, mint_url=watch["mint_url"], cltv=DEFAULT_CLTV),
             log=log,
             interval=args.poll_interval,
+            events=events,
         )
         print(json.dumps({"watches": watches}))
         return 0 if all(watch["status"] == "settled" for watch in watches) else 1
@@ -197,6 +215,7 @@ def main(argv=None):
         print(f"watcher failed: {e}", file=sys.stderr)
         return 1
     finally:
+        events.close()
         try:
             if daemon is not None:
                 asyncio.run_coroutine_threadsafe(daemon.stop(), daemon.asyncio_loop).result(timeout=30)

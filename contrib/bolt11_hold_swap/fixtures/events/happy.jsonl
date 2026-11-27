@@ -1,0 +1,11 @@
+{"ts": 1795811404.365, "event": "started", "amount_sat": 400000, "auto_settle": false, "exit_after_broadcast": false}
+{"ts": 1795811404.42, "event": "balances", "onchain_sat": 5000000, "ecash_sat": 0}
+{"ts": 1795811404.431, "event": "swap_requested", "payment_hash": "a0a38edcc9b7b3af72976671e8ba50c2213449adccb2f9baa342ebab90b62bb2", "locktime": 845, "lockup_address": "bcrt1qquyc3wmeg2zz6uw34trvueamra4p8yz5dzudllvnsuzqlwp8az2sscgz8d", "onchain_amount_sat": 424500, "server_fee_sat": 24500}
+{"ts": 1795811404.51, "event": "quote_created", "quote": "01a21eb3-6aa0-7606-93d1-30f518084cc9", "settle_margin": 22}
+{"ts": 1795811404.696, "event": "held", "settle_deadline": 1185, "locktime": 845, "height": 775}
+{"ts": 1795811404.696, "event": "checks_passed", "margin": 340}
+{"ts": 1795811404.72, "event": "funded", "funding_txid": "f16b3e96754f735e55623fae76a6f558025f6f803eb6fc74ca1e59e66a1e473a", "funding_vout": 0, "onchain_sat": 424500}
+{"ts": 1795811413.04, "event": "claimed", "claim_txid": "cfd83abeb4ed284b300341784fbd63a8f44e4fb4594a752535ea093974355e1a", "preimage": "d17a763117a2fdd932f98a9053b4166788eae708ecf9523ad7c3fb753237e10f"}
+{"ts": 1795811413.265, "event": "settled", "by": "client", "quote": "01a21eb3-6aa0-7606-93d1-30f518084cc9"}
+{"ts": 1795811413.408, "event": "minted", "amount": 400000}
+{"ts": 1795811413.412, "event": "balances", "onchain_sat": 4552500, "ecash_sat": 400000}

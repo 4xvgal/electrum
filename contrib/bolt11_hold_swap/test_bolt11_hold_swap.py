@@ -38,6 +38,8 @@ REDEEM_SCRIPT = _construct_swap_scriptcode(
 LOCKUP_ADDRESS = script_to_p2wsh(REDEEM_SCRIPT)
 AMOUNT_SAT = 9_900
 ONCHAIN_AMOUNT_SAT = 10_050
+ONCHAIN_BALANCE_SAT = 50_000
+MINT_SETTLE_MARGIN = 22
 LOCKTIME = 600
 HEIGHT = 500
 SETTLE_DEADLINE = 900
@@ -50,7 +52,8 @@ SELF_REFUND_TXID = "ee" * 32
 AUTO_SETTLE_MINT_INFO = {
     "nuts": {"4": {"methods": [
         {"method": "bolt11", "unit": "sat", "options": {"description": True}},
-        {"method": "bolt11_hold", "unit": "sat", "options": {"auto_settle_onchain": True}},
+        {"method": "bolt11_hold", "unit": "sat", "options": {
+            "auto_settle_onchain": True, "settle_margin_blocks": MINT_SETTLE_MARGIN}},
     ]}},
 }
 NO_AUTO_SETTLE_MINT_INFO = {
@@ -263,6 +266,15 @@ class MintInfoTests(unittest.TestCase):
                 swap_script.require_mint_auto_settle(mint_info)
 
 
+    def test_reads_the_advertised_settle_margin(self):
+        self.assertEqual(MINT_SETTLE_MARGIN, swap_script.mint_settle_margin(AUTO_SETTLE_MINT_INFO))
+        self.assertIsNone(swap_script.mint_settle_margin(NO_AUTO_SETTLE_MINT_INFO))
+        self.assertIsNone(swap_script.mint_settle_margin(None))
+        self.assertIsNone(swap_script.mint_settle_margin(
+            {"nuts": {"4": {"methods": [
+                {"method": "bolt11_hold", "options": {"settle_margin_blocks": "22"}}]}}}))
+
+
 class MockServer:
 
     def __init__(self, *, pairs, onchain_amount_sat=ONCHAIN_AMOUNT_SAT):
@@ -300,6 +312,7 @@ class MockCli:
         self.settle_failures = settle_failures
         self.on_settle_failure = on_settle_failure
         self.mint_url = "http://127.0.0.1:3338"
+        self.ecash_sat = 0
         self.calls = []
 
     def quote(self, payment_hash, amount_sat, lockup_script=None):
@@ -313,6 +326,10 @@ class MockCli:
         self.calls.append("status")
         return {"quote": quote_id, "hold_state": "HELD", "settle_deadline": self.settle_deadline}
 
+    def balance(self):
+        self.calls.append("balance")
+        return self.ecash_sat
+
     def settle(self, quote_id, preimage):
         self.calls.append("settle")
         assert preimage == PREIMAGE
@@ -325,6 +342,7 @@ class MockCli:
 
     def mint(self, quote_id):
         self.calls.append("mint")
+        self.ecash_sat += AMOUNT_SAT
         return {"quote": quote_id, "amount": AMOUNT_SAT}
 
 
@@ -349,6 +367,9 @@ class MockChain:
 
     def tip_is_stale(self):
         return self.stale
+
+    def balance_sat(self):
+        return ONCHAIN_BALANCE_SAT
 
     def spending_txs(self, *, swap, funding_txid, funding_vout):
         if self.on_spending_txs is not None:
@@ -380,7 +401,7 @@ class MockChain:
 class MockSwap:
 
     def __init__(self, *, settle_deadline=SETTLE_DEADLINE, settle_failures=0, chain=None, claim_timeout=3600,
-                 exit_after_broadcast=False, mint_auto_settle=False, mint_info=None):
+                 exit_after_broadcast=False, mint_auto_settle=False, mint_info=None, events=None):
         self.server = MockServer(pairs=CostTests.PAIRS)
         self.cli = MockCli(settle_deadline=settle_deadline, settle_failures=settle_failures)
         self.chain = chain or MockChain(txs={CLAIM_TXID: claim_tx()})
@@ -388,6 +409,7 @@ class MockSwap:
         self.exit_after_broadcast = exit_after_broadcast
         self.mint_auto_settle = mint_auto_settle
         self.mint_info = AUTO_SETTLE_MINT_INFO if mint_info is None else mint_info
+        self.events = events or swap_script.EventLog()
         self.recovery_dir = Path(tempfile.mkdtemp()) / swap_script.RECOVERY_DIRNAME
 
     def run(self):
@@ -405,6 +427,7 @@ class MockSwap:
             exit_after_broadcast=self.exit_after_broadcast,
             mint_auto_settle=self.mint_auto_settle,
             mint_info=self.mint_info,
+            events=self.events,
         )
 
     def recovery_file(self):
@@ -565,6 +588,320 @@ class MockSwapTests(unittest.TestCase):
         details = context.exception.details
         self.assertEqual("quote-1", details["quote"])
         self.assertEqual(PREIMAGE.hex(), details["preimage"])
+
+
+def read_events(path):
+    lines = Path(path).read_text(encoding="utf-8").splitlines()
+    return [json.loads(line) for line in lines if line.strip()]
+
+
+def event_names(events):
+    return [event["event"] for event in events]
+
+
+def pick(event, *fields):
+    return {field: event[field] for field in fields}
+
+
+class EventLogTests(unittest.TestCase):
+
+    def setUp(self):
+        self.path = Path(tempfile.mkdtemp()) / "nested" / "events.jsonl"
+
+    def log(self, **kwargs):
+        events = swap_script.EventLog(self.path, **kwargs)
+        self.addCleanup(events.close)
+        return events
+
+    def test_emits_nothing_without_a_path(self):
+        events = swap_script.EventLog()
+        events.emit("started", amount_sat=AMOUNT_SAT)
+        self.assertFalse(self.path.exists())
+        self.assertFalse(events.recorded("started"))
+
+    def test_writes_one_flushed_json_object_per_line(self):
+        events = self.log(clock=lambda: 1000.0)
+        events.emit("started", amount_sat=AMOUNT_SAT, auto_settle=True)
+        events.emit("minted", amount=AMOUNT_SAT)
+        self.assertEqual(
+            [
+                {"ts": 1000.0, "event": "started", "amount_sat": AMOUNT_SAT, "auto_settle": True},
+                {"ts": 1000.0, "event": "minted", "amount": AMOUNT_SAT},
+            ],
+            read_events(self.path))
+
+    def test_appends_to_an_existing_file_and_finds_recorded_events(self):
+        first = self.log()
+        first.emit("funded", funding_txid=FUNDING_TXID)
+        second = self.log()
+        self.assertTrue(second.recorded("funded"))
+        self.assertFalse(second.recorded("settled"))
+        second.emit("settled", by="client", quote="quote-1")
+        self.assertEqual(["funded", "settled"], event_names(read_events(self.path)))
+
+    def test_tolerates_a_malformed_line(self):
+        self.path.parent.mkdir(parents=True)
+        self.path.write_text('{"ts": 1, "event": "settled"}\n{"ts": 2, "eve')
+        events = self.log()
+        self.assertTrue(events.recorded("settled"))
+        self.assertFalse(events.recorded("minted"))
+
+    def test_writes_to_stderr_for_a_dash(self):
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            events = swap_script.EventLog("-", clock=lambda: 1000.0)
+            events.emit("started", amount_sat=AMOUNT_SAT)
+            events.close()
+        self.assertEqual(
+            [{"ts": 1000.0, "event": "started", "amount_sat": AMOUNT_SAT}],
+            [json.loads(line) for line in stderr.getvalue().splitlines()])
+
+
+class SwapEventTests(unittest.TestCase):
+
+    def tearDown(self):
+        self.events.close()
+
+    def setUp(self):
+        self.path = Path(tempfile.mkdtemp()) / "events.jsonl"
+        self.events = swap_script.EventLog(self.path)
+
+    def run_swap(self, *, events_disabled=False, **kwargs):
+        events = swap_script.EventLog() if events_disabled else self.events
+        harness = MockSwap(events=events, **kwargs)
+        try:
+            return harness, harness.run()
+        except swap_script.SwapAbort as error:
+            return harness, {"error": str(error)}
+
+    def recorded(self):
+        return read_events(self.path)
+
+    def event(self, name):
+        return next(event for event in self.recorded() if event["event"] == name)
+
+    def balances(self):
+        return [event for event in self.recorded() if event["event"] == "balances"]
+
+    def test_records_the_happy_path_in_order(self):
+        harness, summary = self.run_swap()
+        self.assertEqual("swapped", summary["status"])
+        self.assertEqual(
+            ["started", "balances", "swap_requested", "quote_created", "held", "checks_passed",
+             "funded", "claimed", "settled", "minted", "balances"],
+            event_names(self.recorded()))
+        self.assertEqual(
+            {"amount_sat": AMOUNT_SAT, "auto_settle": False, "exit_after_broadcast": False},
+            pick(self.event("started"), "amount_sat", "auto_settle", "exit_after_broadcast"))
+        self.assertEqual(
+            {"payment_hash": PAYMENT_HASH.hex(), "locktime": LOCKTIME,
+             "onchain_amount_sat": ONCHAIN_AMOUNT_SAT, "server_fee_sat": ONCHAIN_AMOUNT_SAT - AMOUNT_SAT},
+            pick(self.event("swap_requested"), "payment_hash", "locktime",
+                 "onchain_amount_sat", "server_fee_sat"))
+        self.assertEqual(
+            harness.recovery()["lockup_address"], self.event("swap_requested")["lockup_address"])
+        self.assertEqual(
+            {"quote": "quote-1", "settle_margin": MINT_SETTLE_MARGIN},
+            pick(self.event("quote_created"), "quote", "settle_margin"))
+        self.assertEqual(
+            {"settle_deadline": SETTLE_DEADLINE, "locktime": LOCKTIME, "height": HEIGHT},
+            pick(self.event("held"), "settle_deadline", "locktime", "height"))
+        self.assertEqual(SETTLE_DEADLINE - LOCKTIME, self.event("checks_passed")["margin"])
+        self.assertEqual(
+            {"funding_txid": FUNDING_TXID, "funding_vout": 0, "onchain_sat": ONCHAIN_AMOUNT_SAT},
+            pick(self.event("funded"), "funding_txid", "funding_vout", "onchain_sat"))
+        self.assertEqual(
+            {"claim_txid": CLAIM_TXID, "preimage": PREIMAGE.hex()},
+            pick(self.event("claimed"), "claim_txid", "preimage"))
+        self.assertEqual("client", self.event("settled")["by"])
+        self.assertEqual(AMOUNT_SAT, self.event("minted")["amount"])
+        self.assertEqual(
+            [{"onchain_sat": ONCHAIN_BALANCE_SAT, "ecash_sat": 0},
+             {"onchain_sat": ONCHAIN_BALANCE_SAT, "ecash_sat": AMOUNT_SAT}],
+            [pick(event, "onchain_sat", "ecash_sat") for event in self.balances()])
+
+    def test_a_failing_event_stream_does_not_change_the_swap(self):
+        class BrokenStream:
+
+            def write(self, line):
+                raise OSError("the event disk is full")
+
+            def flush(self):
+                raise OSError("the event disk is full")
+
+        events = swap_script.EventLog()
+        events._stream = BrokenStream()
+        harness = MockSwap(events=events)
+        summary = harness.run()
+        self.assertEqual("swapped", summary["status"])
+        self.assertEqual(
+            ["balance", "quote", "status", "settle", "mint", "balance"], harness.cli.calls)
+        self.assertEqual(AMOUNT_SAT, summary["ecash_amount_sat"])
+
+    def test_reads_no_balance_without_an_event_stream(self):
+        harness, summary = self.run_swap(events_disabled=True)
+        self.assertEqual("swapped", summary["status"])
+        self.assertEqual(["quote", "status", "settle", "mint"], harness.cli.calls)
+
+    def test_records_an_abort_before_the_funding_broadcast(self):
+        harness, summary = self.run_swap(settle_deadline=610)
+        self.assertIn("settle_deadline", summary["error"])
+        self.assertEqual(
+            ["started", "balances", "swap_requested", "quote_created", "held", "aborted", "balances"],
+            event_names(self.recorded()))
+        self.assertEqual("checks", self.event("aborted")["stage"])
+        self.assertIn("settle_deadline", self.event("aborted")["reason"])
+        self.assertEqual([], harness.chain.broadcast_txs)
+
+    def test_records_a_failure_after_the_funding_broadcast(self):
+        _, summary = self.run_swap(chain=MockChain(txs={}), claim_timeout=0)
+        self.assertIn("wall-clock", summary["error"])
+        self.assertEqual(
+            ["started", "balances", "swap_requested", "quote_created", "held", "checks_passed",
+             "funded", "failed", "balances"],
+            event_names(self.recorded()))
+        self.assertEqual("claim", self.event("failed")["stage"])
+        self.assertIn("wall-clock", self.event("failed")["error"])
+
+    def test_records_who_settles_when_the_user_goes_offline(self):
+        for auto_settle, settles_by in ((True, "mint"), (False, "watcher")):
+            with self.subTest(settles_by=settles_by):
+                self.events.close()
+                self.setUp()
+                self.run_swap(exit_after_broadcast=True, mint_auto_settle=auto_settle)
+                self.assertEqual(
+                    ["started", "balances", "swap_requested", "quote_created", "held",
+                     "checks_passed", "funded", "offline", "balances"],
+                    event_names(self.recorded()))
+                self.assertEqual(settles_by, self.event("offline")["settles_by"])
+
+    def test_records_the_refund_of_an_unclaimed_lockup(self):
+        self.run_swap(chain=MockChain(txs={}, height_after_first_poll=LOCKTIME))
+        self.assertEqual(REFUND_TXID, self.event("refunded")["refund_txid"])
+        self.assertEqual(
+            ["started", "balances", "swap_requested", "quote_created", "held", "checks_passed",
+             "funded", "refunded", "balances"],
+            event_names(self.recorded()))
+
+
+class WatcherEventTests(unittest.TestCase):
+
+    def tearDown(self):
+        self.events.close()
+
+    def setUp(self):
+        self.directory = Path(tempfile.mkdtemp())
+        self.path = self.directory / "events.jsonl"
+        self.events = swap_script.EventLog(self.path)
+        self.watch_path = self.directory / f"{PAYMENT_HASH.hex()}{swap_script.WATCH_SUFFIX}"
+        self.watch_path.write_text(json.dumps(swap_script.watch_file(recovery_document())))
+
+    def recorded(self):
+        return read_events(self.path)
+
+    def test_records_the_watch_the_claim_and_the_settle(self):
+        results = watcher.poll_all(
+            sources=self.watch_path.parent, chain=MockChain(txs={CLAIM_TXID: claim_tx()}),
+            cli_factory=lambda watch: MockCli(), log=lambda message: None, interval=0,
+            events=self.events)
+        self.assertEqual(["settled"], [result["status"] for result in results])
+        self.assertEqual(["watch_started", "claimed", "settled"], event_names(self.recorded()))
+        self.assertEqual(
+            {"file": str(self.watch_path), "quote": "quote-1", "payment_hash": PAYMENT_HASH.hex(),
+             "locktime": LOCKTIME, "settle_deadline": SETTLE_DEADLINE},
+            pick(self.recorded()[0], "file", "quote", "payment_hash", "locktime", "settle_deadline"))
+        self.assertEqual(
+            {"claim_txid": CLAIM_TXID, "preimage": PREIMAGE.hex()},
+            pick(self.recorded()[1], "claim_txid", "preimage"))
+        self.assertEqual("watcher", self.recorded()[2]["by"])
+
+    def test_records_a_failed_watch(self):
+        self.watch_path.write_text(json.dumps(swap_script.watch_file(
+            recovery_document(settle_deadline=HEIGHT - 1))))
+        results = watcher.poll_all(
+            sources=self.watch_path.parent, chain=MockChain(txs={}),
+            cli_factory=lambda watch: MockCli(), log=lambda message: None, interval=0,
+            events=self.events)
+        self.assertEqual(["failed"], [result["status"] for result in results])
+        self.assertEqual(["watch_started", "failed"], event_names(self.recorded()))
+        self.assertIn("settle_deadline", self.recorded()[1]["error"])
+        self.assertEqual("quote-1", self.recorded()[1]["quote"])
+        self.assertEqual("claim", self.recorded()[1]["stage"])
+
+
+class FakeQuoteCli:
+
+    def __init__(self, states, amount=AMOUNT_SAT):
+        self.states = list(states)
+        self.amount = amount
+        self.calls = []
+
+    def status(self, quote_id):
+        self.calls.append("status")
+        state = self.states.pop(0) if len(self.states) > 1 else self.states[0]
+        return {"quote": quote_id, "hold_state": state, "settle_deadline": SETTLE_DEADLINE,
+                "amount_paid": self.amount}
+
+    def mint(self, quote_id):
+        self.calls.append("mint")
+        return {"quote": quote_id, "amount": self.amount}
+
+
+class FollowTests(unittest.TestCase):
+
+    def tearDown(self):
+        self.events.close()
+
+    def setUp(self):
+        self.path = Path(tempfile.mkdtemp()) / "events.jsonl"
+        self.events = swap_script.EventLog(self.path)
+
+    def follow(self, cli, *, by="mint", mint_tokens=True, timeout=0):
+        return swap_script.run_follow(
+            cli=cli, quote_id="quote-1", by=by, mint_tokens=mint_tokens, log=lambda message: None,
+            events=self.events, timeout=timeout, interval=0)
+
+    def test_records_the_settle_of_the_mint_and_the_mint(self):
+        summary = self.follow(FakeQuoteCli(["HELD", "SETTLED"]), timeout=30)
+        self.assertEqual(["settled", "minted"], event_names(read_events(self.path)))
+        self.assertEqual("mint", read_events(self.path)[0]["by"])
+        self.assertEqual(AMOUNT_SAT, summary["amount"])
+
+    def test_does_not_record_a_second_settle(self):
+        self.events.emit("settled", by="watcher", quote="quote-1")
+        cli = FakeQuoteCli(["SETTLED"])
+        summary = self.follow(cli, by="watcher", mint_tokens=False)
+        self.assertEqual(["settled"], event_names(read_events(self.path)))
+        self.assertNotIn("amount", summary)
+        self.assertEqual(["status"], cli.calls)
+
+    def test_records_the_settle_of_another_quote(self):
+        self.events.emit("settled", by="watcher", quote="quote-0")
+        self.follow(FakeQuoteCli(["SETTLED"]), mint_tokens=False)
+        self.assertEqual(["settled", "settled"], event_names(read_events(self.path)))
+        self.assertEqual("quote-1", read_events(self.path)[1]["quote"])
+
+    def test_reports_a_failed_mint_after_the_settle(self):
+        class BrokenMintCli(FakeQuoteCli):
+
+            def mint(self, quote_id):
+                raise RuntimeError("the mint refused the ecash")
+
+        with self.assertRaises(swap_script.SwapAbort) as context:
+            self.follow(BrokenMintCli(["SETTLED"]))
+        self.assertEqual("mint", context.exception.stage)
+        self.assertEqual(["settled"], event_names(read_events(self.path)))
+
+    def test_refuses_a_cancelled_quote(self):
+        with self.assertRaises(swap_script.SwapAbort) as context:
+            self.follow(FakeQuoteCli(["CANCELLED"]))
+        self.assertIn("cancelled", str(context.exception))
+        self.assertEqual([], read_events(self.path))
+
+    def test_gives_up_after_the_timeout(self):
+        with self.assertRaises(swap_script.SwapAbort) as context:
+            self.follow(FakeQuoteCli(["HELD"]), mint_tokens=False)
+        self.assertIn("stayed HELD", str(context.exception))
 
 
 class RefundTests(unittest.TestCase):
